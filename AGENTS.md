@@ -110,7 +110,7 @@ Signed-off-by: <name> <email>
 ### Useful Resources
 
 - Start with the [documentation index](docs/README.md).
-- Trace a change with the [source map](docs/development/architecture.md) and [testing guide](docs/development/testing.md).
+- Trace a change with the [source map](docs/development/architecture.md).
 - For setup and client behavior, use the [build guide](docs/build.md) and [HTTP reference](docs/server.md).
 - For new server features, check the [server development scope](tools/server/README-dev.md).
 - For parsing, see the [PEG parser](common/peg-parser.cpp), [auto parser](common/chat-auto-parser.h), and [Jinja engine](common/jinja/README.md).

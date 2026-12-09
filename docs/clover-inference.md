@@ -26,7 +26,7 @@ Related: [Server output handling](../tools/server/server-context.cpp)
 | `llama-server --spec-type self` | One active request | Six verifier experts, entropy-based acceptance, temperature zero. |
 | `llama-speculative-self` | One sequence | Defaults to the model’s normal expert count and greedy verification. Width zero runs autoregressively. |
 
-The self-mode server can accept `sat` even if another token ranks first. Its probability threshold falls when the verifier spreads probability across more choices. This can change the answer at temperature zero. 
+The self-mode server can accept `sat` even if another token ranks first. Its probability threshold falls when the verifier spreads probability across more choices. This can change the answer at temperature zero.
 
 Related: [Server defaults](../common/common.h) · [Runner settings](../examples/speculative-self/README.md) · [Penalties](response-penalties.md)
 
