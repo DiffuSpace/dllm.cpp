@@ -1,6 +1,6 @@
 # Trace a chat request through dllm.cpp
 
-Start in [tools/server/main.cpp](../../tools/server/main.cpp). It registers the routes, loads the model, and starts inference. The server target compiles `main.cpp` and `server-http.cpp`; the older `server.cpp` has a separate entry point. [Build target](../../tools/server/CMakeLists.txt)
+Start in [tools/server/main.cpp](../../tools/server/main.cpp). It registers the routes, loads the model, and starts inference. [Build target](../../tools/server/CMakeLists.txt)
 
 ## From messages to committed tokens
 
@@ -34,4 +34,4 @@ flowchart TD
 **Isolate a difference**
 
 - If the standalone runner also diverges, check tokenized inputs, the shared round, and the backend. [Runner](../../examples/speculative-self/speculative-self.cpp)
-- If only HTTP diverges, compare the rendered prompt, effective request settings, and stopping rules. [Test selection](testing.md)
+- If only HTTP diverges, compare the rendered prompt, effective request settings, and stopping rules.

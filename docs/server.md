@@ -4,7 +4,7 @@ One server process loads one model. Choose the decoding mode at startup. Both mo
 
 ## Start a server
 
-From the repository root, run one command with your full GGUF.
+From the repository root, run one command with the Q4_0 GGUF from the [Quick Start](../README.md#2-get-a-clover-gguf). Adjust the model path if you chose a different quantization.
 
 Related: [Build the binary](build.md) · [Prepare weights](models.md)
 
@@ -12,14 +12,14 @@ Related: [Build the binary](build.md) · [Prepare weights](models.md)
 
 ```sh
 # One active request, width-16 self-speculative decoding
-build/bin/llama-server -m models/clover-Q4_K_M.gguf --alias clover --spec-type self -c 4096
+build/bin/llama-server -m models/Clover-35B-A3B-Preview-Q4_0.gguf --alias clover --spec-type self -np 1 -c 4096
 ```
 
 **Concurrent chats.** Autoregressive mode batches active requests and supports nonzero temperature and grammars.
 
 ```sh
 # Autoregressive decoding with four request slots
-build/bin/llama-server -m models/clover-Q4_K_M.gguf --alias clover -np 4 -c 4096
+build/bin/llama-server -m models/Clover-35B-A3B-Preview-Q4_0.gguf --alias clover -np 4 -c 4096
 ```
 
 Note:

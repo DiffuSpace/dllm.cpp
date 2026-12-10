@@ -9,9 +9,9 @@ Check the command first, model loading second, and request settings third.
 
 ## Model startup failures
 
-- **`--spec-type self requires one slot`.** Remove `-np` or set it to one. For concurrent generation, use the [autoregressive launch](server.md#start-a-server).
-- **`failed to create a context supporting the requested decode configuration`.** Check draft weights, at least six verification experts, and batch and microbatch capacities of at least 16 tokens. [Model preparation](models.md)
-- **Missing expert manifest or layer file.** Pair the stripped GGUF with its matching `--moe-experts` directory, or use the full GGUF. [Expert pack layout](models.md#when-a-benchmark-uses-an-expert-pack)
+- **`--spec-type self requires one slot`.** Set `-np 1`. For concurrent generation, use the [autoregressive launch](server.md#start-a-server).
+- **`failed to create a context supporting the requested decode configuration`.** Check draft weights, a model with at least six routed experts per token, and batch and microbatch capacities of at least 16 tokens. [Model preparation](models.md)
+- **Missing expert manifest or layer file.** Pair the stripped GGUF with its matching `--moe-experts` directory, or use the full GGUF. [Expert pack layout](models.md#use-an-expert-pack)
 
 ## Request or output problems
 

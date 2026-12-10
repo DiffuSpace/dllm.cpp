@@ -18,7 +18,7 @@ Self mode applies penalties to both draft and verifier scores at temperature zer
 
 ## Encourage a long answer to finish
 
-Each bias grows linearly after its start position, then holds at its maximum. These are Clover self-mode defaults.
+Each bias grows linearly after its start position, then holds at its maximum. Positions count generated tokens only. These are Clover self-mode defaults.
 
 | Target | Start position | Ramp length | Maximum bias |
 | --- | ---: | ---: | ---: |

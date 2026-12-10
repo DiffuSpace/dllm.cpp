@@ -54,7 +54,7 @@ target_compile_features(tokenizer PRIVATE cxx_std_17)
 **3. Set the checkout path and build from the client directory.**
 
 ```sh
-DLLM_SOURCE=../dllm.cpp
+DLLM_SOURCE=/absolute/path/to/dllm.cpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDLLM_SOURCE="$DLLM_SOURCE"
 cmake --build build --parallel --target tokenizer
 ./build/tokenizer "$DLLM_SOURCE/models/ggml-vocab-llama-bpe.gguf"
