@@ -1,4 +1,3 @@
-#include <cstdlib>
 #include "ggml-metal.h"
 
 #include "ggml-impl.h"
@@ -1581,12 +1580,45 @@ static bool ggml_backend_metal_select_penalized_logits(ggml_backend_t backend, c
                 ggml_backend_buffer_get_type(storage->buffer))) {
         return false;
     }
-    return ggml_metal_select_logits((ggml_metal_t) backend->context, logits, candidates, penalty, result);
+    return ggml_metal_select_logits((ggml_metal_t) backend->context, logits, candidates, penalty, result, nullptr, nullptr, nullptr);
 }
 
 static bool ggml_backend_metal_select_logits(ggml_backend_t backend, const ggml_tensor * logits,
                                              const ggml_logits_candidates * candidates, ggml_logits_selection * result) {
     return ggml_backend_metal_select_penalized_logits(backend, logits, candidates, nullptr, result);
+}
+
+static bool clover_seed_panels(ggml_backend_t backend, const int32_t * ids, int count, int policy) {
+    if (!backend || !ggml_backend_is_metal(backend) || (count && !ids) || count < 0 || policy < 0 || policy > 3)
+        return false;
+    ggml_metal_seed_panels((ggml_metal_t)backend->context, ids, count, policy);
+    return true;
+}
+
+static bool clover_select_pair(ggml_backend_t backend, const ggml_tensor * output,
+                               const ggml_logits_candidates * candidates, ggml_logits_selection * result,
+                               ggml_logits_selection * draft) {
+    const auto * pair = output ? output->view_src : nullptr;
+    if (!backend || !ggml_backend_is_metal(backend) || !pair || pair->op != GGML_OP_MUL_MAT ||
+        pair->op_params[1] != GGML_HINT_PAIRED_16 || pair->op_params[2] <= 0 || pair->ne[0] != 248320 ||
+        pair->ne[1] != 32 || output->ne[0] != 248320 || output->ne[1] != 16 || output->view_offs != 16 * pair->nb[1] ||
+        !pair->buffer ||
+        !ggml_backend_metal_device_supports_buft(backend->device, ggml_backend_buffer_get_type(pair->buffer)) ||
+        !draft || !candidates || candidates->count != 15) {
+        return false;
+    }
+    return ggml_metal_select_logits((ggml_metal_t)backend->context, pair, candidates, nullptr, result, nullptr,
+                                    nullptr, draft);
+}
+
+static bool clover_select_margin(ggml_backend_t backend, const ggml_tensor * logits, ggml_logits_selection * result,
+                                 float * confidence, float * ratios) {
+    if (!backend || !ggml_backend_is_metal(backend) || !logits || logits->ne[1] != 16 || logits->ne[0] < 2 ||
+        !confidence || !ratios) {
+        return false;
+    }
+    return ggml_metal_select_logits((ggml_metal_t)backend->context, logits, nullptr, nullptr, result,
+                                    confidence, ratios, nullptr);
 }
 
 // A resident row can replace the backup only if every layer starts from
@@ -1683,6 +1715,15 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
         }
         if (strcmp(name, "clover_build_experts") == 0) {
             return (void *)clover_build_experts;
+        }
+        if (strcmp(name, "clover_seed_panels") == 0) {
+            return (void *)clover_seed_panels;
+        }
+        if (strcmp(name, "clover_select_pair") == 0) {
+            return (void *)clover_select_pair;
+        }
+        if (strcmp(name, "clover_select_margin") == 0) {
+            return (void *)clover_select_margin;
         }
     }
 

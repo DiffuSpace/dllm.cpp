@@ -20,6 +20,9 @@ struct llama_cparams {
     // 0 = use hparams.n_expert_used. Runtime top-k for MoE (prefill vs decode).
     int32_t  n_expert_used = 0;
     bool clover_repacked = false; // Packed and ordinary expert weights require different graphs.
+    int32_t clover_verify_rows = 16; // valid prefix for causal routed expert products
+    int32_t clover_head_prefix = 0;
+    const float * clover_head_hidden = nullptr; // bound only during a delayed-head verifier call
 
     float rope_freq_base;
     float rope_freq_scale;

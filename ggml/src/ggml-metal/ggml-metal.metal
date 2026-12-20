@@ -10808,7 +10808,80 @@ kernel void kernel_logits_response_bias(device float * logits,
     }
 }
 
-kernel void kernel_logits_tiles(const device float * logits,
+template <bool margin>
+kernel void clover_mask_select(const device float * logits, device logits_tile * summaries, constant int * args,
+                               uint2 group [[threadgroup_position_in_grid]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    int vocab = args[0], row = group.y, tiles = (vocab + 255) / 256;
+    int tile = group.x * 4 + sg;
+    if (tile >= tiles) {
+        return;
+    }
+    const uint active = tile < 960 ? (uint(args[2 + tile / 4]) >> (8 * (tile % 4))) & 255u : 255u;
+    if (!active) {
+        if (!lane)
+            summaries[row * tiles + tile] = {-1.0e20f, tile * 256, 256.f, 0.f, -1.0e20f};
+        return;
+    }
+    const device float * data = logits + size_t(row) * vocab;
+    float values[8], mx = -INFINITY;
+    int best = INT_MAX;
+    bool invalid = false;
+    for (int i = 0; i < 8; ++i) {
+        int j = tile * 256 + i * 32 + lane;
+        values[i] = (active & (1u << i)) ? data[j] : -1.0e20f;
+        invalid |= j < vocab && !isfinite(values[i]);
+        if (values[i] > mx) {
+            mx = values[i];
+            best = j;
+        }
+    }
+    float maximum = simd_max(mx);
+    int argmax = simd_min(mx == maximum ? best : INT_MAX);
+    float mass = 0, moment = 0;
+    if (row < args[1]) {
+        for (int i = 0; i < 8; ++i) {
+            float relative = values[i] - maximum;
+            if (isfinite(relative)) {
+                float weight = exp(relative);
+                mass += weight;
+                moment += weight * relative;
+            }
+        }
+        mass = simd_sum(mass);
+        moment = simd_sum(moment);
+    }
+    if (simd_any(invalid)) {
+        maximum = NAN;
+    }
+    // Reuse the candidate field for the best non-winning logit during
+    // masked drafting. Excluding the index preserves ties at the maximum.
+    float second = -INFINITY;
+    if constexpr (margin) {
+        for (int i = 0; i < 8; ++i) {
+            if (tile * 256 + i * 32 + lane != argmax) {
+                second = max(second, values[i]);
+            }
+        }
+        second = simd_max(second);
+    }
+    if (lane == 0) {
+        float candidate = 0;
+        if constexpr (margin) {
+            candidate = second;
+        } else if (row < args[1] && tile == 0) {
+            candidate = data[args[2 + row]];
+        }
+        summaries[row * tiles + tile] = {maximum, argmax, mass, moment, candidate};
+    }
+}
+
+typedef decltype(clover_mask_select<true>) clover_mask_select_t;
+template [[host_name("clover_mask_tiles")]] kernel clover_mask_select_t clover_mask_select<true>;
+
+template <bool margin>
+kernel void logits_tiles(const device float * logits,
                                 device logits_tile * summaries,
                                 constant int *       args,
                                 uint2                group [[threadgroup_position_in_grid]],
@@ -10850,13 +10923,30 @@ kernel void kernel_logits_tiles(const device float * logits,
     if (simd_any(invalid)) {
         maximum = NAN;
     }
+    // Reuse the candidate field for the best non-winning logit during
+    // masked drafting. Excluding the index preserves ties at the maximum.
+    float second = -INFINITY;
+    if constexpr (margin) {
+        for (int i = 0; i < 8; ++i) {
+            if (tile * 256 + i * 32 + lane != argmax) {
+                second = max(second, values[i]);
+            }
+        }
+        second = simd_max(second);
+    }
     if (lane == 0) {
-        float candidate               = row < args[1] && tile == 0 ? data[args[2 + row]] : 0;
+        float candidate = 0;
+        if constexpr (margin) {
+            candidate = second;
+        } else if (row < args[1] && tile == 0) {
+            candidate = data[args[2 + row]];
+        }
         summaries[row * tiles + tile] = { maximum, argmax, mass, moment, candidate };
     }
 }
 
-kernel void kernel_logits_finish(const device logits_tile * src,
+template <bool margin>
+kernel void logits_finish(const device logits_tile * src,
                                  device logits_tile *       dst,
                                  constant int *             args,
                                  uint                       row [[threadgroup_position_in_grid]],
@@ -10889,10 +10979,25 @@ kernel void kernel_logits_finish(const device logits_tile * src,
     if (simd_any(invalid)) {
         mx = NAN;
     }
+    float candidate = src[0].candidate;
+    if constexpr (margin) {
+        float second = -INFINITY;
+        for (int i = lane; i < tiles; i += 32) {
+            second = max(second, src[i].index == best ? src[i].candidate : src[i].maximum);
+        }
+        candidate = simd_max(second);
+    }
     if (lane == 0) {
-        dst[row] = { mx, best, mass, moment, src[0].candidate };
+        dst[row] = { mx, best, mass, moment, candidate };
     }
 }
+
+typedef decltype(logits_tiles<false>) logits_tiles_t;
+typedef decltype(logits_finish<false>) logits_finish_t;
+template [[host_name("kernel_logits_tiles")]] kernel logits_tiles_t logits_tiles<false>;
+template [[host_name("clover_margin_tiles")]] kernel logits_tiles_t logits_tiles<true>;
+template [[host_name("kernel_logits_finish")]] kernel logits_finish_t logits_finish<false>;
+template [[host_name("clover_margin_finish")]] kernel logits_finish_t logits_finish<true>;
 
 kernel void kernel_get_rows_back_scalar(constant int2 & counts,
                                         device const float * values,
@@ -11614,6 +11719,7 @@ kernel void pack_weight_tiles(const device Q * src,
 typedef decltype(pack_weight_tiles<block_q6_K, true>)                            kernel_pack_q6_striped_t;
 typedef decltype(pack_weight_tiles<block_q4_0, true>)                            pack_q4_tiles_t;
 template [[host_name("kernel_pack_q6_striped")]] kernel kernel_pack_q6_striped_t pack_weight_tiles<block_q6_K, true>;
+template [[host_name("clover_pack_q6_compact")]] kernel kernel_pack_q6_striped_t pack_weight_tiles<block_q6_K, true, true>;
 template [[host_name("kernel_pack_q4_rows")]] kernel pack_q4_tiles_t             pack_weight_tiles<block_q4_0, false>;
 template [[host_name("clover_pack_out8")]] kernel pack_q4_tiles_t pack_weight_tiles<block_q4_0, false, false, true>;
 template [[host_name("clover_pack_planes")]] kernel pack_q4_tiles_t pack_weight_tiles<block_q4_0, false, false, true, 2048>;
@@ -11784,6 +11890,81 @@ kernel void mul_mm_weight_tiles(const device uint * weights, device float * x, d
                                                               group * groups + sg, lane);
 }
 
+// Tentative logits are only a scheduling aid. Keep the first part of
+// the vocabulary and the final control-token range. Fill the rest with
+// finite sentinels for the existing softmax and margin reductions.
+template <bool compact>
+kernel void clover_project_tentative(const device uint * weights, device float * x, device float * dst,
+                                     constant int * dims, uint group [[threadgroup_position_in_grid]],
+                                     ushort lane [[thread_index_in_simdgroup]],
+                                     ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint panel = group * 2 + sg;
+    if (panel * 16 >= uint(dims[3]) && panel * 16 < 245760) {
+        FOR_UNROLL(uint j = 0; j < 8; ++j) { dst[(2 * j + lane / 16) * 248320 + panel * 16 + lane % 16] = -1.0e20f; }
+        return;
+    }
+    clover_weight_panel<true, 64, true, false, false, false, 16, compact>(weights, x, dst, int3(2048, 248320, dims[2]),
+                                                                          panel, lane);
+}
+typedef decltype(clover_project_tentative<false>) clover_project_tentative_t;
+template [[host_name("clover_tentative_vocab")]] kernel clover_project_tentative_t clover_project_tentative<false>;
+template [[host_name("clover_compact_tentative")]] kernel clover_project_tentative_t clover_project_tentative<true>;
+
+template <bool compact>
+kernel void
+clover_project_recent(const device uint * weights, device float * x, device float * dst, constant int * dims,
+                      constant uint * panels, uint group [[threadgroup_position_in_grid]],
+                      ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint panel = group * 2 + sg;
+    if (group < 7680 && (panels[group >> 5] & (1u << (group & 31))) == 0) {
+        FOR_UNROLL(uint j = 0; j < 8; ++j) { dst[(2 * j + lane / 16) * 248320 + panel * 16 + lane % 16] = -1.0e20f; }
+        return;
+    }
+    clover_weight_panel<true, 64, true, false, false, false, 16, compact>(weights, x, dst, int3(2048, 248320, dims[2]),
+                                                                          panel, lane);
+}
+typedef decltype(clover_project_recent<false>) clover_project_recent_t;
+template [[host_name("clover_recent_vocab")]] kernel clover_project_recent_t clover_project_recent<false>;
+template [[host_name("clover_compact_recent")]] kernel clover_project_recent_t clover_project_recent<true>;
+
+kernel void clover_list_recent(const device uint * weights, device float * x, device float * dst, constant int * dims,
+                               constant uint * panels, uint group [[threadgroup_position_in_grid]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    const uint panel = panels[1 + group / 2] * 2 + group % 2;
+    clover_weight_panel<true, 64, true, false, false, false, 16, true>(weights, x, dst, int3(2048, 248320, dims[2]),
+                                                                       panel, lane);
+}
+
+// The i-th verifier row scores the proposal from the next draft position.
+kernel void clover_head_block(const device float4 * rows, device float4 * block, uint i [[thread_position_in_grid]]) {
+    block[i] = rows[i + (i >= 4096 ? 9 * 512 : 0)];
+}
+
+// Reuse the dequantized Q6 tile, with independent FP32 accumulators.
+template <bool compact>
+kernel void clover_project_confirm(const device uint * weights, device float * x, device float * dst,
+                                   constant int * dims, uint group [[threadgroup_position_in_grid]],
+                                   ushort lane [[thread_index_in_simdgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]]) {
+    clover_weight_panel<true, 64, true, true, false, false, 16, compact>(weights, x, dst, int3(2048, 248320, dims[2]),
+                                                                         group * 2 + sg, lane);
+}
+typedef decltype(clover_project_confirm<false>) clover_project_confirm_t;
+template [[host_name("clover_confirm_vocab")]] kernel clover_project_confirm_t clover_project_confirm<false>;
+template [[host_name("clover_compact_confirm")]] kernel clover_project_confirm_t clover_project_confirm<true>;
+
+// Full vocabulary, fixed shape and variable activation stride.
+template <bool compact>
+kernel void clover_project_full(const device uint * weights, device float * x, device float * dst, constant int * dims,
+                                uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                                ushort sg [[simdgroup_index_in_threadgroup]]) {
+    clover_weight_panel<true, 64, true, false, false, false, 16, compact>(weights, x, dst, int3(2048, 248320, dims[2]),
+                                                                          group * 2 + sg, lane);
+}
+typedef decltype(clover_project_full<false>) clover_project_full_t;
+template [[host_name("clover_fixed_vocab")]] kernel clover_project_full_t clover_project_full<false>;
+template [[host_name("clover_compact_full")]] kernel clover_project_full_t clover_project_full<true>;
+
 // Preserve the input row stride, but expose the full projection shape
 // to the compiler so the inner loop and panel addressing are constant.
 kernel void clover_aligned_out(const device uint * weights, device float * x, device float * dst, constant int * dims,
@@ -11802,6 +11983,11 @@ template [[host_name("clover_slab_out")]] kernel mul_mm_weight_tiles_t mul_mm_we
 template [[host_name("kernel_mm_q6_striped")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<true, 32, 1, true>;
 template [[host_name("kernel_mm_q4_grouped")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<false, 64, 4, false>;
 template [[host_name("kernel_mm_q4_linear")]] kernel mul_mm_weight_tiles_t  mul_mm_weight_tiles<false, 128, 1, false>;
+template [[host_name("kernel_mm_q6_pair")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<true, 32, 1, true, true>;
+template [[host_name(
+        "kernel_mm_q4_grouped_pair")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<false, 64, 4, false, true>;
+template [[host_name(
+        "kernel_mm_q4_linear_pair")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<false, 128, 1, false, true>;
 #endif
 
 // One lane owns four channels. Each four-tap dot preserves the

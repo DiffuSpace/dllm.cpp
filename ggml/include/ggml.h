@@ -442,6 +442,8 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_PAIRED_16 = 2,    // Two independent 16-row blocks sharing weights
+        GGML_HINT_TENTATIVE_16 = 4, // Non-final proposal projection. op_params[2] is the vocabulary prefix.
         GGML_HINT_PREFIX_16 = 3,    // Attention op_params[5] valid causal rows, suffix discarded
     };
 

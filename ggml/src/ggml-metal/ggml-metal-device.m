@@ -2081,6 +2081,10 @@ enum ggml_metal_weight_layout ggml_metal_weight_layout_for(const struct ggml_ten
         return GGML_METAL_WEIGHT_F16_PANEL;
     }
     if (weight->type == GGML_TYPE_Q6_K && k == 2048 && m == 248320) {
+        // The slab check also validates FP16 subnormals on this device.
+        if (ggml_metal_clover_active()) {
+            return GGML_METAL_WEIGHT_Q6_COMPACT;
+        }
         return GGML_METAL_WEIGHT_Q6_STRIPED;
     }
     if (weight->type == GGML_TYPE_Q4_0) {
@@ -2160,6 +2164,9 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
     }
     if (layout == GGML_METAL_WEIGHT_Q4_OUT8) {
         name = "clover_pack_out8";
+    }
+    if (layout == GGML_METAL_WEIGHT_Q6_COMPACT) {
+        name = "clover_pack_q6_compact";
     }
     if (router) {
         name = "clover_pack_router";

@@ -14,6 +14,7 @@ typedef struct ggml_metal * ggml_metal_t;
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev);
 void ggml_metal_free(ggml_metal_t ctx);
+void ggml_metal_seed_panels(ggml_metal_t ctx, const int32_t * ids, int count, int policy);
 
 const char * ggml_metal_get_name(ggml_metal_t ctx);
 
@@ -25,7 +26,9 @@ struct ggml_logits_penalty;
 struct ggml_logits_selection;
 bool ggml_metal_select_logits(ggml_metal_t ctx, const struct ggml_tensor * logits,
                               const struct ggml_logits_candidates * candidates,
-                              const struct ggml_logits_penalty * penalty, struct ggml_logits_selection * result);
+                              const struct ggml_logits_penalty * penalty, struct ggml_logits_selection * result,
+                              float * probabilities, float * ratios,
+                              struct ggml_logits_selection * draft);
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);

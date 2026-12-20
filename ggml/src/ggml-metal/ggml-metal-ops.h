@@ -21,6 +21,7 @@ ggml_metal_op_t ggml_metal_op_init(
         int  debug_fusion);
 
 void ggml_metal_op_free(ggml_metal_op_t ctx);
+void ggml_metal_op_set_panels(ggml_metal_op_t ctx, uint32_t * panels, const struct ggml_tensor ** sparse_output, int * short_head);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 

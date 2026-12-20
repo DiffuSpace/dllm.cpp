@@ -1522,6 +1522,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
+        if (res->clover_verify_args[1] != cparams.clover_verify_rows) {
+            ggml_backend_sched_synchronize(sched.get());
+            res->set_clover_verify_rows(cparams.clover_verify_rows);
+        }
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
@@ -1852,7 +1856,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     return decode_with_logits(batch_inp, {});
 }
 
-int llama_context::decode_with_logits(const llama_batch & batch_inp, const llama_logits_consumer & consume) {
+int llama_context::decode_with_logits(const llama_batch & batch_inp, const llama_logits_consumer & consume,
+                                      const llama_logits_consumer & preview) {
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -2083,9 +2088,26 @@ int llama_context::decode_with_logits(const llama_batch & batch_inp, const llama
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                // For a masked Clover draft the auxiliary output is its hidden
+                // state, independent of token selection. Queue the selector before
+                // the blocking hidden-state copy. Verification needs the opposite
+                // order because its auxiliary callback confirms the candidates.
+                const bool late_hidden = cparams.clover_head_prefix && !cparams.causal_attn &&
+                                         preview && res->t_preview &&
+                                         n_outputs == n_outputs_all;
+                if (preview && res->t_preview && n_outputs == n_outputs_all) {
+                    if (!late_hidden) {
+                        preview(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_preview), res->t_preview);
+                    }
+                }
                 // Split outputs still need the normal host copy for every microbatch.
                 if (!consume || n_outputs != n_outputs_all || !consume(backend_res, t_logits)) {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
+                // The auxiliary callback still synchronizes before reading the
+                // hidden state, including when selection falls back to a host copy.
+                if (late_hidden) {
+                    preview(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_preview), res->t_preview);
                 }
             }
         }

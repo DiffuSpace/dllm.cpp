@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <stdexcept>
+#include <map>
 
 using Clock = std::chrono::steady_clock;
 
@@ -18,29 +20,57 @@ static int best(const float * p, int n) {
     return std::max_element(p, p + n) - p;
 }
 
+struct delayed_head {
+    int prefix = 0;
+    std::vector<float> hidden;
+    ggml_logits_selection full{};
+    bool confirmed = false;
+};
+
 static bool self_decode(llama_context * ctx, const std::vector<llama_token> & tokens, int pos, bool all,
                         ggml_logits_selection * selection, const llama_token * proposals,
-                        const common_self_penalty * penalties, std::vector<ggml_logits_penalty_entry> * entries) {
-    auto b     = llama_batch_init(tokens.size(), 0, 1);
+                        const common_self_penalty * penalties, std::vector<ggml_logits_penalty_entry> * entries,
+                        float * confidence = nullptr, int verify_rows = 16, float * ratios = nullptr,
+                        delayed_head * head = nullptr) {
+    auto b = llama_batch_init(tokens.size(), 0, 1);
     b.n_tokens = tokens.size();
     for (int i = 0; i < b.n_tokens; ++i) {
-        b.token[i]     = tokens[i];
+        if (b.token) {
+            b.token[i] = tokens[i];
+        }
         b.pos[i]       = pos + i;
         b.n_seq_id[i]  = 1;
         b.seq_id[i][0] = 0;
         b.logits[i]    = all || i == b.n_tokens - 1;
     }
+    const ggml_tensor * paired_logits = nullptr;
     bool selected = false;
     auto consume = [&](ggml_backend_t backend, const ggml_tensor * logits) {
         const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         if (logits->ne[1] != b.n_tokens || b.n_tokens > GGML_LOGITS_MAX_ROWS) {
             return false;
         }
+        if (paired_logits && logits->view_src == paired_logits && logits->view_offs == 0) {
+            selected = true;
+            return true;
+        }
+        if (confidence && ratios) {
+            using fn = bool (*)(ggml_backend_t, const ggml_tensor *, ggml_logits_selection *, float *, float *);
+            auto select = reinterpret_cast<fn>(ggml_backend_reg_get_proc_address(reg, "clover_select_margin"));
+            if (select && select(backend, logits, selection, confidence, ratios)) {
+                selected = true;
+                return true;
+            }
+            ratios[0] = -1.0f; // Ordinary selection requires a full-width verifier.
+        }
         ggml_logits_candidates candidates{};
         if (proposals) {
             // Causal row i predicts block[i + 1]. The last row supplies only the next argmax.
             candidates.count = b.n_tokens - 1;
-            std::copy_n(proposals + 1, candidates.count, candidates.tokens);
+            // The auxiliary projection has already supplied the exact
+            // candidates. Row j-1 is still valid when input j is wrong.
+            const auto * exact = head && head->confirmed ? head->full.best : proposals;
+            std::copy_n(exact + 1, candidates.count, candidates.tokens);
             candidates.ratio = self_spec_acceptance_ratio;
             candidates.delta = self_spec_acceptance_delta;
         }
@@ -61,7 +91,51 @@ static bool self_decode(llama_context * ctx, const std::vector<llama_token> & to
         }
         return selected;
     };
-    int rc = selection ? llama_decode_with_logits(ctx, b, consume) : llama_decode(ctx, b);
+    int rc;
+    if (head) {
+        auto auxiliary = [&](ggml_backend_t backend, const ggml_tensor * output) {
+            if (!proposals) {
+                GGML_ASSERT(output->type == GGML_TYPE_F32 && ggml_is_contiguous(output) && output->ne[0] == 2048 &&
+                            output->ne[1] == 16);
+                head->hidden.resize(ggml_nelements(output));
+                ggml_backend_synchronize(backend);
+                ggml_backend_tensor_get(output, head->hidden.data(), 0, ggml_nbytes(output));
+                return true;
+            }
+            const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            // Both heads have already been projected. Select their winners in
+            // one submission, falling back to the regular callbacks on failure.
+            if (!penalties && selection && b.n_tokens == 16) {
+                using pair_fn = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_logits_candidates *,
+                                         ggml_logits_selection *, ggml_logits_selection *);
+                auto pair = reinterpret_cast<pair_fn>(ggml_backend_reg_get_proc_address(reg, "clover_select_pair"));
+                ggml_logits_candidates params{};
+                params.count = 15;
+                params.ratio = self_spec_acceptance_ratio;
+                params.delta = self_spec_acceptance_delta;
+                if (pair && pair(backend, output, &params, selection, &head->full)) {
+                    paired_logits = output->view_src;
+                    head->confirmed = true;
+                    return true;
+                }
+            }
+            auto select = reinterpret_cast<ggml_select_logits_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_select_logits"));
+            if (output->ne[0] == 248320 && output->ne[1] == 16 && select) {
+                head->confirmed = select(backend, output, nullptr, &head->full);
+            }
+            return head->confirmed;
+        };
+        rc = llama_decode_clover_head(ctx, b, head->prefix, verify_rows, proposals ? head->hidden.data() : nullptr,
+                                      consume, auxiliary);
+        if (!rc && (head->hidden.empty() || (proposals && !head->confirmed))) {
+            rc = -1; // Never commit unconfirmed proposals.
+        }
+    } else if (verify_rows < 16) {
+        rc = llama_decode_clover_head(ctx, b, 0, verify_rows, nullptr, consume, {});
+    } else {
+        rc = selection ? llama_decode_with_logits(ctx, b, consume) : llama_decode(ctx, b);
+    }
     llama_batch_free(b);
     if (rc) {
         throw std::runtime_error("decode: " + std::to_string(rc));
@@ -113,8 +187,50 @@ static bool accept(const float * logits, int n, int token, bool exact) {
     return exps[token] / z >= std::min(self_spec_acceptance_ratio, self_spec_acceptance_delta * std::exp(-entropy));
 }
 
+// A short prefix is a scheduling hint. Full-vocabulary verification decides
+// acceptance and retries at the original width if the prefix runs out.
+static int clover_verify_length(const std::vector<llama_token> & tokens, const float * prob, const float * ratio) {
+    constexpr int width = 16;
+    constexpr double budget = 3.2;
+    double risk = 0, recent = 0, drop = 0, last = 0;
+    for (int j = 1; j <= width - 3; ++j) {
+        const double p = prob[j], r = ratio[j];
+        if (!(p > 0 && p <= 1 && r >= 0 && r <= 1)) {
+            break;
+        }
+        // An uncertain duplicate often starts a discarded suffix.
+        if (tokens[j] == tokens[j - 1] && p < 0.75) {
+            const double prev = prob[j - 1];
+            return j > 1 && (1 - prev) * p >= 0.8 * prev ? j - 1 : j;
+        }
+
+        // Squared runner-up ratios emphasize near ties. Track the whole
+        // prefix and a shorter window to catch a sudden cluster of ties.
+        risk += r * r;
+        recent = 0.5 * recent + r * r;
+        const double loss = -std::log(p);
+        drop = 0.75 * drop + std::max(0.0, loss - last);
+        last = loss;
+        if (risk >= budget) {
+            return r <= 0.85 ? j - 1 : j;
+        }
+        // Trust local evidence only if the next proposal is at least as
+        // ambiguous. Otherwise a transient dip can cause a full retry.
+        const double next = ratio[j + 1];
+        const double scale = 1 + 2 * next * next;
+        if (next >= r && (recent * scale >= budget || drop * scale >= 4.1)) {
+            return j;
+        }
+        // A jump in confidence can signal a displaced suffix.
+        if (j >= 2 && risk * (prob[j + 1] - p) >= 0.55) {
+            return j;
+        }
+    }
+    return width;
+}
+
 self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
-                                     const common_self_penalty * penalties) {
+                                     const common_self_penalty * penalties, int * draft_limit) {
     self_spec_round result;
     const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
     const int nv = llama_vocab_n_tokens(vocab);
@@ -134,38 +250,82 @@ self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token 
         penalties->apply(adjusted.data(), row, width, preview);
         return static_cast<const float *>(adjusted.data());
     };
-    auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
-    auto state = checkpoint ? std::vector<uint8_t>{} : save(ctx);
-    auto t     = Clock::now();
-    // Draft [pending, MASK, ...] in one noncausal pass. Draft row j predicts the token at j,
-    // so a block of width 16 supplies 15 proposals.
+    std::vector<uint8_t> state;
+    auto t = Clock::now();
     std::vector<llama_token> block(width, llama_vocab_mask(vocab));
     block[0] = pending;
-    llama_set_n_expert_used(ctx, 0);
-    llama_set_causal_attn(ctx, false);
-
-    if (self_decode(ctx, block, pos, true, selection, nullptr, backend_penalties, &entries)) {
-        result.gpu_draft = true;
-        for (int j = 1; j < width; ++j) {
-            block[j] = selected.best[j];
+    // These bounds only schedule work. Acceptance still uses the full vocabulary.
+    const bool predict = draft_limit && selection && opt.rollback && !penalized && pos > 0 && opt.verify_experts == 6 &&
+                         llama_n_rs_seq(ctx) == 16 && llama_n_seq_max(ctx) == 1;
+    float confidence[16] = {}, ratios[16] = {};
+    delayed_head state_head{};
+    constexpr int floor = 81920;
+    if (predict && nv == 248320) {
+        // Start with a regular round. Use the full path when earlier
+        // proposals indicate that a partial projection would be expensive.
+        if (*draft_limit > 0 && *draft_limit <= 131072) {
+            state_head.prefix = *draft_limit;
         }
     } else {
+        draft_limit = nullptr;
+    }
+    auto * head = state_head.prefix > 0 ? &state_head : nullptr;
+    auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
+    if (!checkpoint) {
+        state = save(ctx);
+    }
+    llama_set_n_expert_used(ctx, 0);
+    llama_set_causal_attn(ctx, false);
+    result.gpu_draft =
+            self_decode(ctx, block, pos, true, selection, nullptr, backend_penalties, &entries,
+                        predict ? confidence : nullptr, 16, predict ? ratios : nullptr, head);
+    if (!result.gpu_draft) {
         for (int j = 1; j < width; ++j) {
             block[j] = best(logits(j, true), nv);
         }
     }
-    // Verification must start from the same prefix as drafting. Discard the preview state
-    // before running the proposed block with causal attention.
     llama_set_causal_attn(ctx, true);
     if (checkpoint) {
         checkpoint();
     } else {
         restore(ctx, state, pos);
     }
+    if (result.gpu_draft) {
+        std::copy(selected.best + 1, selected.best + width, block.begin() + 1);
+    }
     result.draft_s = seconds(t);
     t = Clock::now();
     llama_set_n_expert_used(ctx, opt.verify_experts);
-    const bool device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries);
+    const int verify_rows = predict && result.gpu_draft && ratios[0] >= 0
+                                  ? clover_verify_length(block, confidence, ratios)
+                                  : 16;
+    bool device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries,
+                                       nullptr, verify_rows, nullptr, head);
+    bool changed = false;
+    if (head) {
+        // Only accepted inputs affect the causal rows used by the decision.
+        // A changed accepted input invalidates later rows, including the
+        // pending token, so restore and verify the corrected block below.
+        const int count = device_selected ? selected.accepted : width - 1;
+        changed = !std::equal(block.begin() + 1, block.begin() + 1 + count, head->full.best + 1);
+        std::copy(head->full.best + 1, head->full.best + width, block.begin() + 1);
+    }
+    if (draft_limit) {
+        *draft_limit = std::max(floor, *draft_limit);
+        for (int i = 1; i < width; ++i) {
+            if (block[i] < 245760) {
+                *draft_limit = std::max(*draft_limit, (block[i] + 256) & ~255);
+            }
+        }
+    }
+    if (changed || (verify_rows < 16 && (!device_selected || selected.accepted >= verify_rows))) {
+        // The prefix is insufficient or stale. Restore the initial KV and
+        // recurrent state, then evaluate the original proposals at full width.
+        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos, -1)) {
+            throw std::runtime_error("Clover verifier prefix rollback failed");
+        }
+        device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries);
+    }
     // Causal row n predicts block[n + 1]. Accept consecutive proposals from the left:
     // after the first rejection, later rows were conditioned on a token we will discard.
     // Row n also supplies the next pending token, including when every proposal passes.

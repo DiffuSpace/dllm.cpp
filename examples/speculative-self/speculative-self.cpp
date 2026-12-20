@@ -85,6 +85,7 @@ static json generate(llama_context *                  ctx,
     }
     int              pos = 0, rounds = 0, drafted = 0, accepted = 0;
     std::vector<int> accepted_lengths;
+    int draft_limit = 0; // Request-local high water mark for the speculative vocabulary.
     int              gpu_draft = 0, gpu_verify = 0, gpu_ar = 0;
     ggml_logits_selection selected{};
     auto * selection = !exact && (width == 0 || width == 16) ? &selected : nullptr;
@@ -104,7 +105,7 @@ static json generate(llama_context *                  ctx,
     int  pending = best(llama_get_logits_ith(ctx, -1), nv);
     // Use the private layout only when a complete last block fits.
     const bool fits = pos + int64_t(limit) + width <= llama_n_ctx_seq(ctx);
-    llama_clover_request request(ctx, fits ? reg : nullptr);
+    llama_clover_request request(ctx, fits ? reg : nullptr, prompt.data(), int(prompt.size()));
     auto emit    = [&](int t) {
         generated.push_back(t);
         penalties.accept(t);
@@ -131,7 +132,8 @@ static json generate(llama_context *                  ctx,
             done = emit(pending);
             continue;
         }
-        const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties);
+        const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties,
+                                                 request.seeded() ? &draft_limit : nullptr);
         const int n = int(round.tokens.size()) - 1;
         accepted_lengths.push_back(n);
         ++rounds;

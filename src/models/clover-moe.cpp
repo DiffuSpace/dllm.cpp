@@ -49,7 +49,7 @@ llama_clover_session::~llama_clover_session() {
     }
 }
 
-llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg) : ctx(ctx) {
+llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg, const llama_token * prompt, int count) : ctx(ctx) {
     if (!reg || !ctx->get_cparams().flash_attn) {
         return;
     }
@@ -66,6 +66,19 @@ llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg
             ctx->set_clover_repacked(true);
         }
     }
+    // The vocabulary shortlist belongs to this request alone.
+    const auto sched = ctx->get_sched();
+    seed = reinterpret_cast<decltype(seed)>(ggml_backend_reg_get_proc_address(reg, "clover_seed_panels"));
+    if (seed && sched) {
+        constexpr int coverage = 3;
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            const auto b = ggml_backend_sched_get_backend(sched, i);
+            if (seed(b, prompt, count, coverage)) {
+                backend = b;
+                break;
+            }
+        }
+    }
 }
 
 void llama_clover_request::restore() {
@@ -79,6 +92,9 @@ void llama_clover_request::restore() {
 
 llama_clover_request::~llama_clover_request() {
     restore();
+    if (backend) {
+        seed(backend, nullptr, 0, 0);
+    }
 }
 
 static ggml_tensor * projection_slice(ggml_context * ctx, ggml_tensor * projection, int64_t rows, int64_t & offset) {
@@ -408,6 +424,66 @@ std::unique_ptr<llm_graph_context> llama_model_clover_moe::build_arch_graph(cons
     return std::make_unique<graph>(*this, params);
 }
 
+int llama_decode_clover_head(llama_context * ctx, llama_batch batch, int prefix, int rows, const float * hidden,
+                             const llama_logits_consumer & consume, const llama_logits_consumer & auxiliary) {
+    auto & cp = ctx->cparams;
+    const auto & m = ctx->get_model();
+    const bool block = m.arch == LLM_ARCH_CLOVER_MOE && m.masked_draft_reads_recurrent_state_only() &&
+                       batch.n_tokens == 16 && batch.pos && batch.token && batch.pos[0] > 0 &&
+                       cp.flash_attn && cp.n_rs_seq == 16 && cp.n_seq_max == 1 && cp.n_ubatch >= 16 &&
+                       rows >= 1 && rows <= 16 && consume && (!cp.causal_attn || cp.n_expert_used == 6);
+    if (!prefix) {
+        if (!block || !cp.causal_attn) {
+            return ctx->decode_with_logits(batch, consume);
+        }
+    } else if (!block || !m.output || m.output->type != GGML_TYPE_Q6_K || m.output->ne[0] != 2048 ||
+               m.output->ne[1] != 248320 || m.output_s || !ctx->loras->empty() || !auxiliary ||
+               cp.causal_attn != (hidden != nullptr) || prefix < 256 || prefix > 245760 || prefix % 256 != 0) {
+        return -1;
+    }
+    struct reset_head {
+        llama_cparams & params;
+        ~reset_head() {
+            params.clover_head_prefix = 0;
+            params.clover_head_hidden = nullptr;
+            params.clover_verify_rows = 16;
+        }
+    } reset{cp};
+    cp.clover_head_prefix = prefix;
+    cp.clover_head_hidden = hidden;
+    cp.clover_verify_rows = rows;
+    return ctx->decode_with_logits(batch, consume, auxiliary);
+}
+
+// The same graph may serve a short first attempt and a full retry.
+// Update both the routed expert dispatch and the recurrent/attention hints.
+void llm_graph_result::set_clover_verify_rows(int rows) {
+    clover_verify_args[1] = rows;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        auto * node = ggml_graph_node(gf, i);
+        if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_GATED_DELTA_NET) {
+            node->op_params[4] = GGML_HINT_PREFIX_16;
+            node->op_params[5] = rows;
+        }
+    }
+}
+
+struct clover_head_input final : llm_graph_input_i {
+    ggml_tensor * rows;
+    const float * data;
+
+    void set_input(const llama_ubatch *) override {
+        GGML_ASSERT(data);
+        ggml_backend_tensor_set(rows, data, 0, ggml_nbytes(rows));
+        data = nullptr;
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        data = params.cparams.clover_head_hidden;
+        return data != nullptr;
+    }
+};
+
 llama_model_clover_moe::graph::graph(const llama_model_clover_moe & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -468,13 +544,34 @@ llama_model_clover_moe::graph::graph(const llama_model_clover_moe & model, const
     }
     cur = inpL;
 
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
-
+    cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
-
+    if (cparams.clover_head_prefix && cparams.causal_attn) {
+        auto input = std::make_unique<clover_head_input>();
+        input->rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 2048, 16);
+        input->data = cparams.clover_head_hidden;
+        ggml_set_input(input->rows);
+        auto * all = ggml_mul_mat(ctx0, model.output, ggml_concat(ctx0, cur, input->rows, 1));
+        ggml_mul_mat_set_hint(all, GGML_HINT_PAIRED_16);
+        all->op_params[2] = cparams.clover_head_prefix;
+        res->add_input(std::move(input));
+        ggml_set_output(all);
+        cur = ggml_view_2d(ctx0, all, all->ne[0], 16, all->nb[1], 0);
+        res->t_preview = ggml_view_2d(ctx0, all, all->ne[0], 16, all->nb[1], 16 * all->nb[1]);
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+        if (cparams.clover_head_prefix) {
+            res->t_preview = res->t_embd;
+            ggml_mul_mat_set_hint(cur, GGML_HINT_TENTATIVE_16);
+            cur->op_params[2] = cparams.clover_head_prefix;
+        }
+    }
+    if (cparams.clover_head_prefix) {
+        ggml_set_output(res->t_preview);
+        ggml_build_forward_expand(gf, res->t_preview);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
     ggml_build_forward_expand(gf, cur);

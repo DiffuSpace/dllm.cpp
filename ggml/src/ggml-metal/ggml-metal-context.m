@@ -31,6 +31,20 @@ struct ggml_metal {
     ggml_metal_library_t lib;
 
     id<MTLBuffer> logits_scratch;
+
+    // One bit per 32-token panel below the control-token range. A full
+    // first draft starts a fresh request before any tentative projection.
+    uint32_t recent_panels[32][240];
+    uint32_t hot_panels[240];
+    uint32_t prompt_panels[240];
+    int panel_policy, confirmed_rows;
+    unsigned panel_turn;
+    int panel_count;
+    bool defer_panels, panels_pending, panel_mask;
+    const struct ggml_tensor * sparse_output;
+    int short_head;
+    bool short_ready, short_panels;
+    int32_t short_prior[16];
     ggml_metal_event_t ev_cpy; // for async copies
 
     dispatch_queue_t d_queue;
@@ -98,6 +112,11 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
     // init context
     ggml_metal_t res = calloc(1, sizeof(struct ggml_metal));
+    if (res && ggml_metal_clover_active()) {
+        res->panel_mask = true;
+        res->defer_panels = true;
+        res->panel_count = 24;
+    }
 
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
 
@@ -315,31 +334,140 @@ struct logits_tile {
     float mass, moment, candidate;
 };
 
-bool ggml_metal_select_logits(ggml_metal_t                          ctx,
+// Reuse the maxima already produced by the full-vocabulary selection.
+// Scoring a panel early never makes its tokens eligible for unchecked acceptance.
+// Each bit covers 32 vocabulary entries. IDs at 245760 and above are
+// already evaluated by the unconditional part of the tentative head.
+void ggml_metal_seed_panels(ggml_metal_t ctx, const int32_t * ids, int count, int policy) {
+    memset(ctx->prompt_panels, 0, sizeof(ctx->prompt_panels));
+    ctx->panel_policy = policy;
+    ctx->confirmed_rows = 0;
+    if (policy & 1) {
+        for (int i = 0; i < count; ++i) {
+            const uint32_t t = (uint32_t)ids[i];
+            if (t < 245760)
+                ctx->prompt_panels[t >> 10] |= 1u << ((t >> 5) & 31);
+        }
+    }
+}
+
+static void clover_recent_panels(ggml_metal_t ctx, const struct logits_tile * data, bool reset) {
+    if (reset) {
+        memset(ctx->recent_panels, 0, sizeof(ctx->recent_panels));
+        ctx->panel_turn = 0;
+    }
+    uint32_t * bits = ctx->recent_panels[ctx->panel_turn++ % 32];
+    memset(bits, 0, sizeof(ctx->hot_panels));
+    const int n = ctx->panel_count;
+    // Short projections expose draft rows 1 through 8 contiguously.
+    // This list only schedules provisional work, never final acceptance.
+    // The verifier rows precede the draft in the same output. Use only
+    // the causal rows through correction and only on successful short calls.
+    const int more = ctx->short_panels && (ctx->panel_policy & 2) ? ctx->confirmed_rows : 0;
+    for (int r = ctx->short_panels ? -more : 1; r < (ctx->short_panels ? 8 : 16); ++r) {
+        const struct logits_tile * row = data + (r < 0 ? r + more - 8 : r) * 970;
+        float top[64];
+        int ids[64];
+        for (int j = 0; j < n; ++j) {
+            top[j] = -INFINITY;
+            ids[j] = 0;
+        }
+        for (int t = 0; t < 970; ++t) {
+            const float value = row[t].maximum;
+            if (value <= top[n - 1])
+                continue;
+            int j = n - 1;
+            while (j > 0 && top[j - 1] < value) {
+                top[j] = top[j - 1];
+                ids[j] = ids[j - 1];
+                --j;
+            }
+            top[j] = value;
+            ids[j] = row[t].index;
+        }
+        for (int j = 0; j < n; ++j) {
+            const uint32_t token = (uint32_t)ids[j];
+            if (token < 245760)
+                bits[token >> 10] |= 1u << ((token >> 5) & 31);
+        }
+    }
+    // Always include the first 8,192 IDs. A panel ages out after 32 rounds.
+    for (int i = 0; i < 240; ++i) {
+        uint32_t mask = i < 8 ? UINT32_MAX : ctx->prompt_panels[i];
+        for (int j = 0; j < 32; ++j)
+            mask |= ctx->recent_panels[j][i];
+        ctx->hot_panels[i] = mask;
+    }
+}
+
+// The paired selector already completed. Its private scratch buffer
+// remains valid until the next selection on this context. Consume it
+// on the calling thread before any tentative head can use the mask.
+static void clover_finish_panels(ggml_metal_t ctx) {
+    if (ctx->panels_pending) {
+        clover_recent_panels(
+                ctx, (const struct logits_tile *)ctx->logits_scratch.contents + (ctx->short_panels ? 8 : 16) * 970,
+                false);
+        ctx->short_panels = false;
+        ctx->panels_pending = false;
+    }
+}
+
+// A provisional Clover head is private to the selector. Only active
+// panels are written. Restore the dense representation for the diagnostic
+// hashes and any fallback consumer before it can inspect inactive scores.
+static void clover_dense_mask(ggml_metal_t ctx, const struct ggml_tensor * logits) {
+    struct ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(logits);
+    id<MTLBuffer> raw = (id<MTLBuffer>)bid.metal;
+    GGML_ASSERT(raw.contents && logits->ne[0] == 248320 && logits->ne[1] == 16);
+    float * data = (float *)((char *)raw.contents + bid.offs);
+    for (int r = 0; r < 16; ++r) {
+        for (uint32_t t = 0; t < 7680; ++t) {
+            if (!(ctx->hot_panels[t / 32] & (1u << (t % 32)))) {
+                for (int i = 0; i < 32; ++i)
+                    data[248320 * r + 32 * t + i] = -1.0e20f;
+            }
+        }
+    }
+    ctx->sparse_output = NULL;
+}
+
+static bool clover_select_impl(ggml_metal_t ctx,
                               const struct ggml_tensor *            logits,
                               const struct ggml_logits_candidates * candidates,
                               const struct ggml_logits_penalty *    penalty,
-                              struct ggml_logits_selection *        result) {
+                              struct ggml_logits_selection * result,
+                               float * probabilities, float * ratios,
+                               struct ggml_logits_selection * draft) {
+    clover_finish_panels(ctx);
     if (!logits || !result || !ggml_metal_device_get_props(ctx->dev)->has_simdgroup_reduction ||
         logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) || logits->ne[0] < 1 ||
-        logits->ne[0] > INT32_MAX / GGML_LOGITS_MAX_ROWS || logits->ne[1] < 1 || logits->ne[1] > GGML_LOGITS_MAX_ROWS ||
+        logits->ne[0] > INT32_MAX / GGML_LOGITS_MAX_ROWS || logits->ne[1] < 1 || (draft ? logits->ne[1] != 32 : logits->ne[1] > GGML_LOGITS_MAX_ROWS) ||
         logits->ne[2] != 1 || logits->ne[3] != 1) {
         return false;
     }
-    const int rows = logits->ne[1], vocab = logits->ne[0], tiles = (vocab + 255) / 256;
+    const int rows = draft ? 16 : logits->ne[1], vocab = logits->ne[0], tiles = (vocab + 255) / 256;
+    const int compact = draft ? ctx->short_head : 0;
+    const int dispatched = compact ? 16 : logits->ne[1];
+    if (draft && (vocab != 248320 || penalty || probabilities || ratios || !candidates ||
+                  candidates->count != 15)) {
+        return false;
+    }
     int       count = candidates ? candidates->count : 0;
     if (count < 0 || count > rows || (count && (!(candidates->ratio > 0) || !(candidates->delta > 0)))) {
         return false;
     }
-    int args[2 + GGML_LOGITS_MAX_ROWS] = { vocab, count };
+    // Request the existing log-sum-exp reduction for the proposal distribution.
+    int args[2 + 2 * GGML_LOGITS_MAX_ROWS] = { vocab, probabilities ? rows : count };
     for (int r = 0; r < count; ++r) {
-        args[r + 2] = candidates->tokens[r];
+        args[r + 2] = draft ? 0 : candidates->tokens[r];
         if (args[r + 2] < 0 || args[r + 2] >= vocab) {
             return false;
         }
     }
     @autoreleasepool {
-        const char *                           name = "kernel_logits_tiles";
+        const bool mask = ctx->sparse_output == logits;
+        const char *                           name = mask ? "clover_mask_tiles" : ratios ? "clover_margin_tiles" : "kernel_logits_tiles";
         struct ggml_metal_pipeline_with_params pipeline =
             ggml_metal_library_compile_pipeline(ctx->lib, name, name, NULL);
         if (!pipeline.pipeline || ggml_metal_pipeline_simd_width(pipeline) != 32 ||
@@ -365,8 +493,12 @@ bool ggml_metal_select_logits(ggml_metal_t                          ctx,
                 return false;
             }
         }
-        const size_t final_offset = (size_t) rows * tiles * sizeof(struct logits_tile);
-        size_t scratch_size = final_offset + rows * sizeof(struct logits_tile);
+        const size_t capacity = dispatched;
+        const size_t tile_start = 0;
+        const size_t final_offset = capacity * tiles * sizeof(struct logits_tile);
+        const int active = dispatched;
+        const size_t stats_start = final_offset;
+        size_t scratch_size = final_offset + capacity * sizeof(struct logits_tile);
         size_t adjusted_offset = 0, entries_offset = 0, stops_offset = 0;
         if (adjust) {
             adjusted_offset = (scratch_size + 255) & ~(size_t) 255;
@@ -383,7 +515,7 @@ bool ggml_metal_select_logits(ggml_metal_t                          ctx,
             ctx->logits_scratch = scratch;
         }
         id<MTLBuffer>                          summaries    = ctx->logits_scratch;
-        const char *                           finish       = "kernel_logits_finish";
+        const char *                           finish       = ratios ? "clover_margin_finish" : "kernel_logits_finish";
         struct ggml_metal_pipeline_with_params reduce =
             ggml_metal_library_compile_pipeline(ctx->lib, finish, finish, NULL);
         if (!reduce.pipeline || ggml_metal_pipeline_simd_width(reduce) != 32) {
@@ -431,35 +563,68 @@ bool ggml_metal_select_logits(ggml_metal_t                          ctx,
         }
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_buffer(enc, source, 0);
-        ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { summaries, 0 }, 1);
-        ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 2);
-        ggml_metal_encoder_dispatch_threadgroups(enc, (tiles + 3) / 4, rows, 1, 128, 1, 1);
+        ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id){summaries, tile_start}, 1);
+        if (mask) {
+            int masked_args[242] = {vocab, dispatched};
+            memcpy(masked_args + 2, ctx->hot_panels, sizeof(ctx->hot_panels));
+            ggml_metal_encoder_set_bytes(enc, masked_args, sizeof(masked_args), 2);
+        } else {
+            ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 2);
+        }
+        ggml_metal_encoder_dispatch_threadgroups(enc, (tiles + 3) / 4, active, 1, 128, 1, 1);
         ggml_metal_encoder_memory_barrier(enc);
         ggml_metal_encoder_set_pipeline(enc, reduce);
-        ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { summaries, 0 }, 0);
-        ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { summaries, final_offset }, 1);
+        ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { summaries, tile_start }, 0);
+        ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { summaries, stats_start }, 1);
         ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 2);
-        ggml_metal_encoder_dispatch_threadgroups(enc, rows, 1, 1, 32, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, active, 1, 1, 32, 1, 1);
         ggml_metal_encoder_end_encoding(enc);
         ggml_metal_encoder_free(enc);
         [cmd commit];
         [cmd waitUntilCompleted];
         const struct logits_tile * stats =
-            (const struct logits_tile *) ((const char *) summaries.contents + final_offset);
+            (const struct logits_tile *) ((const char *) summaries.contents + stats_start);
         bool ok          = cmd.status == MTLCommandBufferStatusCompleted;
+        // The first half contains the causal rows, the second the complete
+        // draft. Candidate IDs become known only after both reductions.
+        const float * raw_pair = NULL;
+        if (draft) {
+            id<MTLBuffer> raw = (id<MTLBuffer>)source.metal;
+            if (!ok || !raw.contents) {
+                return false;
+            }
+            raw_pair = (const float *)((const char *)raw.contents + source.offs);
+            draft->accepted = 0;
+            if (compact)
+                memcpy(draft->best, ctx->short_prior, sizeof(ctx->short_prior));
+            for (int j = compact ? 1 : 0; j < (compact ? 9 : rows); ++j) {
+                const struct logits_tile * confirmed = stats + (compact ? 7 : rows) + j;
+                if (!isfinite(confirmed->maximum) || confirmed->index < 0 || confirmed->index >= vocab) {
+                    return false;
+                }
+                draft->best[j] = confirmed->index;
+            }
+        }
         result->accepted = 0;
-        for (int r = 0; ok && r < rows; ++r) {
+        for (int r = 0; ok && r < (compact ? compact : rows); ++r) {
             if (!isfinite(stats[r].maximum)) {
                 ok = false;
                 break;
             }
             result->best[r] = stats[r].index;
+            if (probabilities) {
+                probabilities[r] = 1.0f / stats[r].mass;
+                if (ratios) {
+                    ratios[r] = expf(stats[r].candidate - stats[r].maximum);
+                }
+            }
             if (r >= count || result->accepted != r) {
                 continue;
             }
             double mass = stats[r].mass, moment = stats[r].moment;
             double entropy   = log(mass) - moment / mass;
-            double log_p     = (double) stats[r].candidate - stats[r].maximum - log(mass);
+            const float candidate = draft ? raw_pair[(size_t) r * vocab + draft->best[r + 1]] : stats[r].candidate;
+            double log_p     = (double) candidate - (double) stats[r].maximum - log(mass);
             double threshold = fmin(log(candidates->ratio), log(candidates->delta) - entropy);
             // Clipping log(p) at log(1e-12) changes entropy by at most vocab * 1e-12/e.
             // Resolve numerically marginal decisions with the reference CPU implementation.
@@ -469,8 +634,103 @@ bool ggml_metal_select_logits(ggml_metal_t                          ctx,
             }
             result->accepted += log_p >= threshold;
         }
+        if (ok && !compact && draft && ctx->panel_count) {
+            if (ctx->defer_panels) {
+                ctx->panels_pending = true;
+            } else {
+                clover_recent_panels(ctx, (const struct logits_tile *)summaries.contents + rows * tiles, false);
+            }
+        }
+        if (ok && ctx->panel_count && vocab == 248320 && rows == 16 && !count) {
+            const bool first = ratios && logits->op_params[1] != GGML_HINT_TENTATIVE_16;
+            const struct ggml_tensor * pair = logits->view_src;
+            const bool confirmed = !probabilities && pair && pair->op == GGML_OP_MUL_MAT &&
+                                   pair->op_params[1] == GGML_HINT_PAIRED_16 && pair->op_params[2] > 0;
+            if (first || confirmed) {
+                clover_recent_panels(ctx, (const struct logits_tile *)summaries.contents, first);
+            }
+        }
         return ok;
     }
+}
+
+bool ggml_metal_select_logits(ggml_metal_t ctx, const struct ggml_tensor * logits,
+                              const struct ggml_logits_candidates * candidates,
+                              const struct ggml_logits_penalty * penalty, struct ggml_logits_selection * result,
+                              float * probabilities, float * ratios,
+                              struct ggml_logits_selection * draft) {
+    ctx->short_ready = false;
+    if (ctx->short_head) {
+        // Only the private paired-head callback can consume packed rows.
+        // Other consumers, including host fallback, need a full projection.
+        const struct ggml_tensor * pair = ctx->sparse_output;
+        GGML_ASSERT(pair && (pair == logits || logits->view_src == pair));
+        ctx->sparse_output = NULL;
+        const int n = ctx->short_head;
+        const bool eligible = draft && pair == logits && result && candidates && candidates->count == 15 && !penalty &&
+                              !probabilities && !ratios;
+        bool ok = eligible && clover_select_impl(ctx, logits, candidates, penalty, result, probabilities,
+                                                 ratios, draft);
+        ctx->short_head = 0;
+        const bool exhausted = ok && result->accepted >= n;
+        const bool changed = ok && !exhausted &&
+                             memcmp(draft->best + 1, ctx->short_prior + 1, (size_t)result->accepted * sizeof(int32_t));
+        if (ok && !exhausted && !changed) {
+            if (ctx->panel_count) {
+                ctx->panels_pending = true;
+                ctx->short_panels = true;
+                ctx->confirmed_rows = result->accepted + 1;
+                if (!ctx->defer_panels)
+                    clover_finish_panels(ctx);
+            }
+            return true;
+        }
+        // Recreate the exact regular layout before selecting or consulting
+        // CPU logits. The normal caller still owns any model rollback.
+        @autoreleasepool {
+            struct ggml_metal_buffer_id w = ggml_metal_weight_tiles(pair->src[0], GGML_METAL_WEIGHT_Q6_COMPACT, false);
+            GGML_ASSERT(w.metal);
+            const char * fn = "clover_compact_confirm";
+            struct ggml_metal_pipeline_with_params p = ggml_metal_library_compile_pipeline(ctx->lib, fn, fn, NULL);
+            GGML_ASSERT(p.pipeline);
+            id<MTLCommandQueue> q = ggml_metal_device_get_queue(ctx->dev);
+            id<MTLCommandBuffer> cmd = [q commandBuffer];
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd, false);
+            ggml_metal_encoder_set_pipeline(enc, p);
+            ggml_metal_encoder_set_buffer(enc, w, 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pair->src[1]), 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pair), 2);
+            int dims[] = {2048, 248320, 2048, 0};
+            ggml_metal_encoder_set_bytes(enc, dims, sizeof(dims), 3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 7760, 1, 1, 64, 1, 1);
+            ggml_metal_encoder_end_encoding(enc);
+            ggml_metal_encoder_free(enc);
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            GGML_ASSERT(cmd.status == MTLCommandBufferStatusCompleted);
+        }
+    }
+    if (ctx->sparse_output && ctx->sparse_output == logits &&
+        (!ratios || !probabilities || draft || penalty || candidates)) {
+        ggml_metal_synchronize(ctx);
+        clover_dense_mask(ctx, logits);
+    }
+    const bool ok =
+            clover_select_impl(ctx, logits, candidates, penalty, result, probabilities, ratios, draft);
+    // Record the proposals from this round only. Full confirmation still
+    // owns every emitted ID, and a failed prefix forces complete replay.
+    if (ok && !draft && !penalty && !candidates && ratios && probabilities &&
+        logits->op_params[1] == GGML_HINT_TENTATIVE_16 && logits->ne[0] == 248320 && logits->ne[1] == 16) {
+        if (ggml_metal_clover_active()) {
+            memcpy(ctx->short_prior, result->best, sizeof(ctx->short_prior));
+            ctx->short_ready = true;
+        }
+    }
+    if (!ok && ctx->sparse_output && ctx->sparse_output == logits) {
+        ggml_metal_synchronize(ctx);
+        clover_dense_mask(ctx, logits);
+    }
+    return ok;
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -632,6 +892,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     @autoreleasepool {
         ctx->gf = gf;
+        ctx->sparse_output = NULL;
+        ctx->short_head=0;
 
         ctx->n_nodes_0 = MIN(n_main, gf->n_nodes);
         ctx->n_nodes_1 = gf->n_nodes - ctx->n_nodes_0;
@@ -679,6 +941,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
+        // Flush before any early tentative projection. Otherwise let the
+        // first group of layers run while the CPU updates the next mask.
+        if (ctx->panels_pending) {
+            for (int i = 0; i < ctx->n_nodes_0; ++i) {
+                const struct ggml_tensor * op = gf->nodes[i];
+                if (op->op == GGML_OP_MUL_MAT && op->op_params[1] == GGML_HINT_TENTATIVE_16) {
+                    clover_finish_panels(ctx);
+                    break;
+                }
+            }
+        }
+
         // On a single Clover graph, submit the first input projection before
         // encoding the rest of the initial segment. Keep the original
         // boundary for the large command buffer on the encoding queue.
@@ -724,6 +998,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
         // remember the command buffer for the next iteration
         ctx->cmd_buf_last = ctx->cmd_bufs[n_cb].obj;
+
+        clover_finish_panels(ctx);
 
         // prepare the rest of the command buffers asynchronously (optional)
         // cmd_buf[0.. n_cb)
@@ -923,6 +1199,11 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->debug_graph,
             ctx->debug_fusion);
 
+        if (ctx->panel_count && ctx->panel_turn) {
+            ggml_metal_op_set_panels(ctx_op, ctx->hot_panels,
+                                     ctx->panel_mask && ctx->n_cb == 1 && cb_idx == 0 ? &ctx->sparse_output : NULL,
+                                     ctx->short_ready && ctx->n_cb == 1 && cb_idx == 0 ? &ctx->short_head : NULL);
+        }
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);
             if (res == 0) {

@@ -150,7 +150,10 @@ struct llama_context {
 
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
-    int decode_with_logits(const llama_batch & batch_inp, const llama_logits_consumer & consume);
+    int decode_with_logits(const llama_batch & batch_inp, const llama_logits_consumer & consume,
+                           const llama_logits_consumer & preview = {});
+    friend int llama_decode_clover_head(llama_context *, llama_batch, int, int, const float *,
+                                        const llama_logits_consumer &, const llama_logits_consumer &);
 
     //
     // state save/load

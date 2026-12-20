@@ -22,22 +22,34 @@ struct LLAMA_API llama_clover_session {
 };
 
 struct LLAMA_API llama_clover_request {
-    llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg);
+    llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg, const llama_token * prompt, int count);
     ~llama_clover_request();
     llama_clover_request(const llama_clover_request &) = delete;
     llama_clover_request & operator=(const llama_clover_request &) = delete;
     void restore();
+    bool seeded() const { return backend != nullptr; }
 
 private:
     llama_context * ctx;
     std::vector<const ggml_tensor *> weights;
     bool (*convert)(const ggml_tensor * const *, int, bool) = nullptr;
+    ggml_backend_t backend = nullptr;
+    bool (*seed)(ggml_backend_t, const int32_t *, int, int) = nullptr;
 };
 
 // A consumer that returns true has handled the entire logits tensor. Otherwise
 // decode makes the logits available through the usual host accessors.
 using llama_logits_consumer = std::function<bool(ggml_backend_t, const ggml_tensor *)>;
 LLAMA_API int llama_decode_with_logits(llama_context * ctx, llama_batch batch, const llama_logits_consumer & consume);
+
+// With prefix zero, only the first rows of the causal block are valid.
+// Discard the suffix or roll back before a full-width retry. Otherwise
+// speculate with a partial draft projection, then recompute all proposal
+// scores alongside the verifier. auxiliary receives normalized hidden rows
+// during draft, then full proposal logits during causal verification.
+LLAMA_API int llama_decode_clover_head(llama_context * ctx, llama_batch batch, int prefix, int rows,
+                                       const float * hidden, const llama_logits_consumer & consume,
+                                       const llama_logits_consumer & auxiliary);
 
 // Restore after exactly one noncausal masked preview on the indicated sequence.
 // An empty checkpoint requires the caller to save the ordinary sequence state.
