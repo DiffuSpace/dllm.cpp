@@ -11418,7 +11418,45 @@ kernel void kernel_check_weight_tile_layout(device uint * supported, ushort lane
     }
 }
 
-template <typename Q, bool striped>
+// Two neighboring 16-column banks feed the same 16-row activation slice.
+// Verify both the K progression and channel interleave before using them.
+template <int K, int rows = 16> inline bool clover_wide_layout() {
+    constexpr auto basic = mpp::tensor_ops::matmul2d_descriptor(
+            16, 16, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto wide = mpp::tensor_ops::matmul2d_descriptor(
+            rows, 32, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<basic, execution_simdgroups<1>> original;
+    mpp::tensor_ops::matmul2d<wide, execution_simdgroups<1>> candidate;
+    auto b = original.template get_right_input_cooperative_tensor<float, half, float>();
+    auto t = candidate.template get_right_input_cooperative_tensor<float, half, float>();
+    if (t.get_capacity() != K || b.get_capacity() != 16) {
+        return false;
+    }
+    for (ushort i = 0; i < K; ++i) {
+        auto src = b.get_multidimensional_index((i % 8) + 8 * ((i / 16) % 2));
+        auto dst = t.get_multidimensional_index(i);
+        if (dst[0] != src[0] + 32 * (i / 32) || dst[1] != src[1] + 16 * ((i / 8) % 2)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+kernel void clover_check_slab(device uint * supported, ushort lane [[thread_index_in_simdgroup]]) {
+    // Reinterpreting low bits as half requires half subnormals to survive conversion.
+    float2 pair = float2(as_type<half2>(uint(lane + 1) * 0x00100001u));
+    bool ok = all(pair * float2(0x1p24f, 0x1p20f) == float2(lane + 1)) && matching_weight_tile_layout<32>() &&
+              matching_weight_tile_layout<64>() && matching_weight_tile_layout<128>() &&
+              matching_weight_tile_layout<256>();
+    bool all_lanes = simd_all(ok);
+    bool wide = simd_all(clover_wide_layout<32>() && clover_wide_layout<64>() && clover_wide_layout<128>() &&
+                         clover_wide_layout<32, 8>() && clover_wide_layout<128, 8>());
+    if (lane == 0) {
+        *supported = all_lanes ? (wide ? 3u : 1u) : 0u;
+    }
+}
+
+template <typename Q, bool striped, bool compact = false, bool aligned_out = false, uint span = 8>
 kernel void pack_weight_tiles(const device Q * src,
                               device uint *    dst,
                               constant uint2 & dims,
@@ -11438,6 +11476,15 @@ kernel void pack_weight_tiles(const device Q * src,
         }
         const uint sub                                     = 2 * (k32 % 8) + lane / 16;
         ((device char *) (tile + 8))[sub * 16 + lane % 16] = block.scales[sub];
+    } else if constexpr (aligned_out) {
+        // Use a whole 2048 x 512 shared matrix or eight output tiles.
+        // Each span keeps its original size, with all half scales first.
+        static_assert(span == 8 || span == 2048);
+        tile = dst + (group / span) * (span * 72);
+        bits = tile + 8 * span;
+        if (lane < 16) {
+            ((device half *)tile)[lane * span + group % span] = src[(panel * 16 + lane) * n32 + k32].d;
+        }
     } else {
         tile = dst + 72 * weight_tile_offset<striped>(panel, k32, n32);
         bits = tile + 8;
@@ -11451,6 +11498,7 @@ kernel void pack_weight_tiles(const device Q * src,
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;
     auto layout = op.template get_right_input_cooperative_tensor<float, half, float>();
     uint low0 = 0, low1 = 0, high = 0;
+    uint packed[3] = {};
     for (ushort i = 0; i < 16; ++i) {
         auto       xy  = layout.get_multidimensional_index(i);
         const uint row = panel * 16 + xy[1], x = xy[0];
@@ -11460,7 +11508,19 @@ kernel void pack_weight_tiles(const device Q * src,
             const uint       base = (sub / 8) * 128, pos = col % 32;
             const device Q & block = src[row * (k / 256) + col / 256];
             code                   = (block.ql[base / 2 + (quarter % 2) * 32 + pos] >> (4 * (quarter / 2))) & 15;
-            high |= uint((block.qh[base / 4 + pos] >> (2 * quarter)) & 3) << (2 * i);
+            const uint top = uint((block.qh[base / 4 + pos] >> (2 * quarter)) & 3);
+            if constexpr (compact) {
+                // Sixteen six-bit codes occupy the original three 32-bit words.
+                // Only positions 5 and 10 cross a word boundary.
+                const uint value = code | (top << 4);
+                const uint word = (6 * i) / 32, shift = (6 * i) % 32;
+                packed[word] |= value << shift;
+                if (shift > 26) {
+                    packed[word + 1] |= value >> (32 - shift);
+                }
+                continue;
+            }
+            high |= top << (2 * i);
         } else {
             const device Q & block = src[row * n32 + k32];
             code                   = (block.qs[x % 16] >> (4 * (x / 16))) & 15;
@@ -11470,6 +11530,17 @@ kernel void pack_weight_tiles(const device Q * src,
         } else {
             low1 |= code << (4 * (i - 8));
         }
+    }
+    if constexpr (compact) {
+        bits[lane] = packed[0];
+        bits[32 + lane] = packed[1];
+        bits[64 + lane] = packed[2];
+        return;
+    }
+    if constexpr (aligned_out) {
+        const uint s = group % span;
+        ((device uint2 *)bits)[(s / 2 * 32 + lane) * 2 + s % 2] = uint2(low0, low1);
+        return;
     }
     bits[lane]      = low0;
     bits[32 + lane] = low1;
@@ -11482,29 +11553,72 @@ typedef decltype(pack_weight_tiles<block_q6_K, true>)                           
 typedef decltype(pack_weight_tiles<block_q4_0, true>)                            pack_q4_tiles_t;
 template [[host_name("kernel_pack_q6_striped")]] kernel kernel_pack_q6_striped_t pack_weight_tiles<block_q6_K, true>;
 template [[host_name("kernel_pack_q4_rows")]] kernel pack_q4_tiles_t             pack_weight_tiles<block_q4_0, false>;
+template [[host_name("clover_pack_out8")]] kernel pack_q4_tiles_t pack_weight_tiles<block_q4_0, false, false, true>;
+template [[host_name("clover_pack_planes")]] kernel pack_q4_tiles_t pack_weight_tiles<block_q4_0, false, false, true, 2048>;
 
-template <bool six, int K, int groups, bool striped>
-kernel void mul_mm_weight_tiles(const device uint * weights,
-                                device float *      x,
-                                device float *      dst,
-                                constant int *      dims,
-                                uint                group [[threadgroup_position_in_grid]],
-                                ushort              lane [[thread_index_in_simdgroup]],
-                                ushort              sg [[simdgroup_index_in_threadgroup]]) {
-    const uint     panel = group * groups + sg, n32 = dims[0] / 32;
-    auto           a    = tensor(x, dextents<int, 2>(dims[0], 16), array<int, 2>{ 1, dims[2] });
-    auto           out  = tensor(dst, dextents<int, 2>(dims[1], 16));
+inline float clover_q6_value(uint bits) {
+    // All 64 codes are represented exactly as multiples of 2^-24.
+    return float(as_type<half>(ushort(bits & 63u))) * 0x1p24f;
+}
+
+template <bool six, int K, bool striped, bool paired, bool gated = false, bool slab = false, int columns = 16,
+          bool compact = false, int rows = 16, bool aligned_out = false, uint span = 8>
+inline void clover_weight_panel(const device uint * weights, device float * x, device float * dst, int3 dims,
+                                uint panel, ushort lane, const device float * gate = nullptr) {
+    const uint n32 = dims.x / 32;
+    auto a = tensor(x, dextents<int, 2>(dims[0], paired ? 32 : rows), array<int, 2>{1, dims[2]});
+    auto out = tensor(dst, dextents<int, 2>(dims[1], paired ? 32 : rows));
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 16, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        rows, columns, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> mm;
     auto         b     = mm.template get_right_input_cooperative_tensor<float, half, float>();
     auto         acc   = mm.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+    auto second = mm.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
     ushort       first = 0;
     const ushort row0 = b.get_multidimensional_index(first)[1], row1 = b.get_multidimensional_index(4)[1];
     for (uint k = 0; k < uint(dims[0]); k += K) {
         FOR_UNROLL(ushort part = 0; part < K / 32; ++part) {
             const uint          k32 = k / 32 + part;
+            if constexpr (slab) {
+                FOR_UNROLL(ushort bank = 0; bank < columns / 16; ++bank) {
+                    const uint index = panel * (columns / 16) + bank;
+                    uint low0, low1;
+                    half2 d;
+                    if constexpr (aligned_out) {
+                        static_assert(!striped && !six && columns == 16 && K == 128);
+                        const uint block = index * n32 + k32;
+                        const uint s = block % span;
+                        const device uint * base = weights + block / span * (span * 72);
+                        const device half * scales = (const device half *)base;
+                        d = half2(scales[row0 * span + s], scales[row1 * span + s]);
+                        const uint2 w = ((const device uint2 *)(base + 8 * span))[(s / 2 * 32 + lane) * 2 + s % 2];
+                        low0 = w.x;
+                        low1 = w.y;
+                    } else {
+                        const device uint * tile = weights + 72 * weight_tile_offset<striped>(index, k32, n32);
+                        low0 = tile[8 + lane];
+                        low1 = tile[40 + lane];
+                        const device half * scales = (const device half *)tile;
+                        d = half2(scales[row0], scales[row1]);
+                    }
+                    const float2 bias = float2(-8.h * d);
+                    FOR_UNROLL(ushort hi = 0; hi < 2; ++hi) {
+                        const uint w = hi ? low1 : low0;
+                        const float2 scale = hi ? float2(d / 16.h) * 16.f : float2(d);
+                        FOR_UNROLL(ushort j = 0; j < 4; ++j) {
+                            // Two mantissas encode q * 2^-24 or q * 2^-20 without integer conversion.
+                            const uint q = (w >> (8 * (j / 2))) & ((j & 1) ? 0x00f000f0u : 0x000f000fu);
+                            const float2 coeff = float2(as_type<half2>(q));
+                            const half2 z = half2(scale * ((j & 1) ? 0x1p20f : 0x1p24f) * coeff + bias);
+                            b[part * columns + hi * (columns / 2) + bank * 8 + j] = z.x;
+                            b[part * columns + hi * (columns / 2) + bank * 8 + j + 4] = z.y;
+                        }
+                    }
+                }
+                continue;
+            }
             const device uint * tile;
             const device uint * bits;
             if constexpr (six) {
@@ -11515,6 +11629,35 @@ kernel void mul_mm_weight_tiles(const device uint * weights,
                 bits = tile + 8;
             }
             const uint low0 = bits[lane], low1 = bits[lane + 32], high = six ? bits[lane + 64] : 0;
+            if constexpr (compact) {
+                // Static offsets avoid an indexed word array on the M5 Pro.
+                // Codes 5 and 10 each take bits from two adjacent words.
+                const float s0 = float(((const device half *)tile)[row0]) *
+                                 float(((const device char *)(tile + 8))[(2 * (k32 % 8) + 0) * 16 + row0]);
+                b[part * 16 + 0] = half(s0 * clover_q6_value(low0) - 32.f * s0);
+                b[part * 16 + 1] = half(s0 * clover_q6_value(low0 >> 6) - 32.f * s0);
+                b[part * 16 + 2] = half(s0 * clover_q6_value(low0 >> 12) - 32.f * s0);
+                b[part * 16 + 3] = half(s0 * clover_q6_value(low0 >> 18) - 32.f * s0);
+                const float s1 = float(((const device half *)tile)[row1]) *
+                                 float(((const device char *)(tile + 8))[(2 * (k32 % 8) + 0) * 16 + row1]);
+                b[part * 16 + 4] = half(s1 * clover_q6_value(low0 >> 24) - 32.f * s1);
+                b[part * 16 + 5] = half(s1 * clover_q6_value((low0 >> 30) | (low1 << 2)) - 32.f * s1);
+                b[part * 16 + 6] = half(s1 * clover_q6_value(low1 >> 4) - 32.f * s1);
+                b[part * 16 + 7] = half(s1 * clover_q6_value(low1 >> 10) - 32.f * s1);
+                const float s2 = float(((const device half *)tile)[row0]) *
+                                 float(((const device char *)(tile + 8))[(2 * (k32 % 8) + 1) * 16 + row0]);
+                b[part * 16 + 8] = half(s2 * clover_q6_value(low1 >> 16) - 32.f * s2);
+                b[part * 16 + 9] = half(s2 * clover_q6_value(low1 >> 22) - 32.f * s2);
+                b[part * 16 + 10] = half(s2 * clover_q6_value((low1 >> 28) | (high << 4)) - 32.f * s2);
+                b[part * 16 + 11] = half(s2 * clover_q6_value(high >> 2) - 32.f * s2);
+                const float s3 = float(((const device half *)tile)[row1]) *
+                                 float(((const device char *)(tile + 8))[(2 * (k32 % 8) + 1) * 16 + row1]);
+                b[part * 16 + 12] = half(s3 * clover_q6_value(high >> 8) - 32.f * s3);
+                b[part * 16 + 13] = half(s3 * clover_q6_value(high >> 14) - 32.f * s3);
+                b[part * 16 + 14] = half(s3 * clover_q6_value(high >> 20) - 32.f * s3);
+                b[part * 16 + 15] = half(s3 * clover_q6_value(high >> 26) - 32.f * s3);
+                continue;
+            }
             FOR_UNROLL(ushort g = 0; g < 4; ++g) {
                 const ushort r = (g % 2) ? row1 : row0;
                 float        scale, bias;
@@ -11540,11 +11683,60 @@ kernel void mul_mm_weight_tiles(const device uint * weights,
         }
         auto input = a.slice(k, 0);
         mm.run(input, b, acc);
+        if constexpr (paired) {
+            // Reuse this dequantized tile without mixing the two reductions.
+            auto preview = a.slice(k, 16);
+            mm.run(preview, b, second);
+        }
     }
-    acc.store(out.slice(panel * 16, 0));
+    if constexpr (gated) {
+        // The 16 scalar gates broadcast over the 2048 output channels.
+        FOR_UNROLL(ushort i = 0; i < 8; ++i) {
+            const ushort token = acc.get_multidimensional_index(i)[1];
+            const float gain = 1.f / (1.f + exp(-gate[token]));
+            acc[i] *= gain;
+        }
+    }
+    acc.store(out.slice(panel * columns, 0));
+    if constexpr (rows == 8) {
+        // Keep the discarded half defined for downstream full-size operations.
+        static_assert(columns == 32 && !paired && !gated);
+        FOR_UNROLL(uint j = 8; j < 16; ++j) { dst[j * dims[1] + panel * 32 + lane] = 0.0f; }
+    }
+    if constexpr (paired) {
+        second.store(out.slice(panel * 16, 16));
+    }
+}
+
+kernel void clover_shared_down(const device uint * weights, device float * x, device float * dst,
+                               const device float * gate, uint panel [[threadgroup_position_in_grid]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    clover_weight_panel<false, 128, false, false, true>(weights, x, dst, int3(512, 2048, 512), panel, lane, gate);
+}
+
+template <bool six, int K, int groups, bool striped, bool paired = false, bool slab = false>
+kernel void mul_mm_weight_tiles(const device uint * weights, device float * x, device float * dst, constant int * dims,
+                                uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                                ushort sg [[simdgroup_index_in_threadgroup]]) {
+    clover_weight_panel<six, K, striped, paired, false, slab>(weights, x, dst, int3(dims[0], dims[1], dims[2]),
+                                                              group * groups + sg, lane);
+}
+
+// Preserve the input row stride, but expose the full projection shape
+// to the compiler so the inner loop and panel addressing are constant.
+kernel void clover_aligned_out(const device uint * weights, device float * x, device float * dst, constant int * dims,
+                               uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    clover_weight_panel<false, 128, false, false, false, true, 16, false, 16, true>(
+            weights, x, dst, int3(4096, 2048, dims[2]), group, lane);
+}
+
+kernel void clover_fixed_out(const device uint * weights, device float * x, device float * dst, constant int * dims,
+                             uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    clover_weight_panel<false, 128, false, false, false, true>(weights, x, dst, int3(4096, 2048, dims[2]), group, lane);
 }
 
 typedef decltype(mul_mm_weight_tiles<true, 32, 1, true>)                    mul_mm_weight_tiles_t;
+template [[host_name("clover_slab_out")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<false, 256, 16, false, false, true>;
 template [[host_name("kernel_mm_q6_striped")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<true, 32, 1, true>;
 template [[host_name("kernel_mm_q4_grouped")]] kernel mul_mm_weight_tiles_t mul_mm_weight_tiles<false, 64, 4, false>;
 template [[host_name("kernel_mm_q4_linear")]] kernel mul_mm_weight_tiles_t  mul_mm_weight_tiles<false, 128, 1, false>;
@@ -11936,11 +12128,7 @@ template [[host_name("panel_from_q4")]] kernel prepare_panel_t  prepare_panel<bl
 template [[host_name("panel_from_f32")]] kernel prepare_panel_t prepare_panel<float4x4, 1, dequantize_f32>;
 template [[host_name("panel_from_f16")]] kernel prepare_panel_t prepare_panel<half4x4, 1, dequantize_f16>;
 
-kernel void kernel_mm_f16_panel(device half *   panels,
-                                device float *  x,
-                                device float *  dst,
-                                constant int4 & dims,
-                                uint            group [[threadgroup_position_in_grid]]) {
+inline void clover_half_panel(device half * panels, device float * x, device float * dst, int4 dims, uint group) {
     const int first_row = group * 16;
     auto      weights   = tensor(panels + first_row * dims.x, dextents<int, 2>(16, dims.x));
     auto      input     = tensor(x, dextents<int, 2>(dims.x, 16), array<int, 2>{ 1, dims.z });
@@ -11954,9 +12142,179 @@ kernel void kernel_mm_f16_panel(device half *   panels,
     mm.run(input, weights, result);
     result.store(output.slice(first_row, 0));
 }
+// Assign independent projections of one normalized block to a common grid.
+// Only the quantized panels use 32 channels in the wider variant.
+template <int wide_k = 0, int groups = 1>
+kernel void clover_project_inputs(device float * x, const device uint * main_w, device uint * aux, device half * small0,
+                                  device half * small1, device float * dst, constant int2 & dims,
+                                  uint group [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int columns = wide_k ? 32 : 16;
+    uint panel = group * groups + sg;
+    if (panel < 8192 / columns) {
+        clover_weight_panel<false, wide_k ? wide_k : 32, false, false, false, true, columns>(
+                main_w, x, dst, int3(2048, 8192, dims.x), panel, lane);
+        return;
+    }
+    panel -= 8192 / columns;
+    dst += 8192 * 16;
+    if (dims.y == 9216) {
+        clover_half_panel(panel < 32 ? (device half *)aux : small0, x, dst + (panel / 32) * 512 * 16,
+                          int4(2048, 512, dims.x, 0), panel % 32);
+    } else if (panel < 4096 / columns) {
+        clover_weight_panel<false, wide_k ? 64 : 32, false, false, false, true, columns>(
+                aux, x, dst, int3(2048, 4096, dims.x), panel, lane);
+    } else {
+        panel -= 4096 / columns;
+        clover_half_panel(panel < 2 ? small0 : small1, x, dst + (4096 + (panel / 2) * 32) * 16,
+                          int4(2048, 32, dims.x, 0), panel % 2);
+    }
+}
+
+typedef decltype(clover_project_inputs<>) clover_inputs_t;
+template [[host_name("clover_slab_inputs")]] kernel clover_inputs_t clover_project_inputs<>;
+template [[host_name("clover_wide_linear")]] kernel clover_inputs_t clover_project_inputs<128, 2>;
+// The causal recurrent projections have two small FP16 matrices. Launch
+// these first, then run both Q4 matrices through a common 128-wide loop.
+// The attention variant keeps its FP16 matrices after the Q4 projection.
+template <bool attention, int rows>
+kernel void clover_uniform_inputs(device float * x, const device uint * main_w, device uint * aux, device half * small0,
+                                  device half * small1, device float * dst, constant int2 & dims,
+                                  uint group [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
+    uint panel = group * 2 + sg;
+    if constexpr (attention) {
+        if (panel >= 256) {
+            panel -= 256;
+            clover_half_panel(panel < 32 ? (device half *)aux : small0, x, dst + (8192 + (panel / 32) * 512) * 16,
+                              int4(2048, 512, dims.x, 0), panel % 32);
+            return;
+        }
+    } else {
+        if (panel < 4) {
+            clover_half_panel(panel < 2 ? small0 : small1, x, dst + (12288 + (panel / 2) * 32) * 16,
+                              int4(2048, 32, dims.x, 0), panel % 2);
+            return;
+        }
+        panel -= 4;
+    }
+    const bool second = !attention && panel >= 256;
+    const device uint * weights = second ? aux : main_w;
+    device float * output = second ? dst + 8192 * 16 : dst;
+    clover_weight_panel<false, attention ? 32 : 128, false, false, false, true, 32, false, rows>(
+            weights, x, output, int3(2048, second ? 4096 : 8192, dims.x), second ? panel - 256 : panel, lane);
+}
+
+template [[host_name("clover_linear16")]] kernel clover_inputs_t clover_uniform_inputs<false, 16>;
+template [[host_name("clover_linear8")]] kernel clover_inputs_t clover_uniform_inputs<false, 8>;
+template [[host_name("clover_attn16")]] kernel clover_inputs_t clover_uniform_inputs<true, 16>;
+template [[host_name("clover_attn8")]] kernel clover_inputs_t clover_uniform_inputs<true, 8>;
+
+kernel void kernel_mm_f16_panel(device half * panels, device float * x, device float * dst, constant int4 & dims,
+                                uint group [[threadgroup_position_in_grid]]) {
+    clover_half_panel(panels, x, dst, dims, group);
+}
+
 #endif
 
 #ifdef GGML_METAL_HAS_TENSOR
+// Convert the F32 router and scalar gate to the same half values as
+// panel_from_f32. Lay out groups of eight coefficients in SIMD lane order.
+// The Q4 layout check validates the 32-to-128 inner tile mapping.
+kernel void clover_pack_router(const device float * src, device half * dst, constant uint2 & dims,
+                               uint tile [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 16, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> mm;
+    auto layout = mm.template get_right_input_cooperative_tensor<float, half, float>();
+    FOR_UNROLL(ushort j = 0; j < 16; ++j) {
+        const auto pos = layout.get_multidimensional_index(j);
+        const uint row = tile / 64 * 16 + pos[1];
+        const uint col = tile % 64 * 32 + pos[0];
+        dst[tile * 512 + (j / 8 * 32 + lane) * 8 + j % 8] = row < dims.y ? half(src[row * 2048 + col]) : 0.h;
+    }
+}
+
+inline void clover_router_panel(device half * panels, device float * x, device float * dst, int4 dims, uint group,
+                                ushort lane) {
+    auto a = tensor(x, dextents<int, 2>(2048, 16), array<int, 2>{1, dims.z});
+    auto out = tensor(dst, dextents<int, 2>(dims.y, 16));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 16, 128, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> mm;
+    auto b = mm.template get_right_input_cooperative_tensor<float, half, float>();
+    auto acc = mm.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>,
+                                                              metal::remove_addrspace_t<decltype(b)>, float>();
+    const device half * w = panels + 32768 * group;
+    for (uint i = 0; i < 2048; i += 128) {
+        FOR_UNROLL(ushort j = 0; j < 8; ++j) {
+            FOR_UNROLL(ushort t = 0; t < 8; ++t) { b[8 * j + t] = w[16 * i + 256 * j + 8 * lane + t]; }
+        }
+        auto input = a.slice(i, 0);
+        mm.run(input, b, acc);
+    }
+    acc.store(out.slice(16 * group, 0));
+}
+
+// Decode each 16 by 32 Q4 tile with the reference conversion, then put
+// each lane's coefficients in the same order as the router operand.
+kernel void clover_pack_kv(const device block_q4_0 * src, device half * dst, constant uint2 & dims,
+                           uint tile [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup half decoded[512];
+    half4x4 values;
+    dequantize_q4_0(src + (tile / 64 * 16 + lane / 2) * 64 + tile % 64, lane % 2, values);
+    FOR_UNROLL(ushort i = 0; i < 16; ++i) { decoded[lane * 16 + i] = values[i / 4][i % 4]; }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 16, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> mm;
+    auto layout = mm.template get_right_input_cooperative_tensor<float, half, float>();
+    FOR_UNROLL(ushort i = 0; i < 16; ++i) {
+        const auto pos = layout.get_multidimensional_index(i);
+        dst[tile * 512 + (i / 8 * 32 + lane) * 8 + i % 8] = decoded[pos[1] * 32 + pos[0]];
+    }
+    (void)dims;
+}
+
+template <int rows>
+kernel void clover_packed_attention(device float * x, const device uint * main_w, device half * key,
+                                    device half * value, device half * unused, device float * dst, constant int2 & dims,
+                                    uint group [[threadgroup_position_in_grid]],
+                                    ushort lane [[thread_index_in_simdgroup]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint panel = 2 * group + sg;
+    if (panel < 256) {
+        clover_weight_panel<false, 64, false, false, false, true, 32, false, rows>(
+                main_w, x, dst, int3(2048, 8192, dims.x), panel, lane);
+    } else {
+        const uint p = panel - 256;
+        clover_router_panel(p < 32 ? key : value, x, dst + (8192 + p / 32 * 512) * 16, int4(2048, 512, dims.x, 0),
+                            p % 32, lane);
+    }
+    (void)unused;
+}
+typedef decltype(clover_packed_attention<16>) clover_packed_attention_t;
+template [[host_name("clover_packed_attn16")]] kernel clover_packed_attention_t clover_packed_attention<16>;
+template [[host_name("clover_packed_attn8")]] kernel clover_packed_attention_t clover_packed_attention<8>;
+
+kernel void clover_shared_planes(device float * x, device half * router, const device uint * gate, const device uint * up,
+                               device half * scalar, device float * dst, constant int & stride,
+                               uint tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint group = tid * 2 + sg;
+    if (group < 16) {
+        clover_router_panel(router, x, dst, int4(2048, 256, stride, 0), group, lane);
+    } else if (group < 80) {
+        const uint offset = 16 * 256 + (group >= 48 ? 512 : 0);
+        clover_weight_panel<false, 128, false, false, false, true, 16, false, 16, true, 2048>(
+                group < 48 ? gate : up, x, dst + offset, int3(2048, 1024, stride), (group - 16) % 32, lane);
+    } else if (group == 80) {
+        clover_router_panel(scalar, x, dst + 16 * 1280, int4(2048, 1, stride, 0), 0, lane);
+    }
+}
+
 kernel void kernel_clover_multi_panel(device float * x,
                                       device half *  router,
                                       device half *  gate,

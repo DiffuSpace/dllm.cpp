@@ -543,7 +543,7 @@ struct ggml_metal_device {
     ggml_metal_library_t library;
 
     struct ggml_metal_device_props props;
-    int weight_tile_layout;  // 0 unknown, 1 compatible, -1 unsupported
+    int weight_tile_layout;  // 0 unknown, -1 unsupported, bit 0 standard, bit 1 wide
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
@@ -1182,6 +1182,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_CUSTOM:
+            if (ggml_metal_is_input_panels(op)) {
+                return dev->props.has_tensor &&
+                       ggml_metal_device_supports_kernel(dev, "clover_slab_inputs", 32);
+            }
             if (ggml_metal_is_router_shared_projections(op)) {
                 return dev->props.has_tensor && ggml_metal_device_supports_kernel(dev, "kernel_clover_multi_panel", 32);
             }
@@ -2080,8 +2084,14 @@ enum ggml_metal_weight_layout ggml_metal_weight_layout_for(const struct ggml_ten
         return GGML_METAL_WEIGHT_Q6_STRIPED;
     }
     if (weight->type == GGML_TYPE_Q4_0) {
+        if (ggml_metal_clover_active() && k == 512 && m == 2048 && strstr(weight->name, "ffn_down_shexp.")) {
+            return GGML_METAL_WEIGHT_Q4_LINEAR;
+        }
         if (k == 2048 && m == 8192) {
             return GGML_METAL_WEIGHT_Q4_GROUPED;
+        }
+        if (k == 4096 && m == 2048 && ggml_metal_clover_active()) {
+            return GGML_METAL_WEIGHT_Q4_OUT8;
         }
         if ((k == 2048 && m == 4096) || (k == 4096 && m == 2048)) {
             return GGML_METAL_WEIGHT_Q4_LINEAR;
@@ -2092,7 +2102,7 @@ enum ggml_metal_weight_layout ggml_metal_weight_layout_for(const struct ggml_ten
 
 static bool supports_weight_tile_layout(ggml_metal_device_t dev) {
     if (dev->weight_tile_layout == 0) {
-        const char *                           name = "kernel_check_weight_tile_layout";
+        const char *                           name = ggml_metal_clover_active() ? "clover_check_slab" : "kernel_check_weight_tile_layout";
         struct ggml_metal_pipeline_with_params pipeline =
             ggml_metal_library_compile_pipeline(dev->library, name, name, NULL);
         dev->weight_tile_layout = -1;
@@ -2114,12 +2124,14 @@ static bool supports_weight_tile_layout(ggml_metal_device_t dev) {
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status == MTLCommandBufferStatusCompleted && *(const uint32_t *) result.contents) {
-            dev->weight_tile_layout = 1;
+            dev->weight_tile_layout = *(const uint32_t *) result.contents;
         }
         [result release];
     }
     return dev->weight_tile_layout > 0;
 }
+
+bool ggml_metal_supports_wide_inputs(ggml_metal_device_t dev) { return dev->weight_tile_layout == 3; }
 
 struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *    t,
                                                     enum ggml_metal_weight_layout layout,
@@ -2132,10 +2144,29 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
             ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return none;
     }
-    if (layout == GGML_METAL_WEIGHT_PLAIN || layout != ggml_metal_weight_layout_for(t)) {
+    const bool planes = layout == GGML_METAL_WEIGHT_SHARED_PLANES;
+    const bool shared = (layout == GGML_METAL_WEIGHT_Q4_LINEAR || planes) && t->type == GGML_TYPE_Q4_0 &&
+                        ggml_is_matrix(t) && ggml_is_contiguous(t) && t->ne[0] == 2048 && t->ne[1] == 512;
+    const bool router = layout == GGML_METAL_WEIGHT_ROUTER && t->type == GGML_TYPE_F32 && ggml_is_matrix(t) &&
+                        ggml_is_contiguous(t) && t->ne[0] == 2048 && (t->ne[1] == 256 || t->ne[1] == 1);
+    const bool kv = layout == GGML_METAL_WEIGHT_KV && t->type == GGML_TYPE_Q4_0 && ggml_is_matrix(t) &&
+                    ggml_is_contiguous(t) && t->ne[0] == 2048 && t->ne[1] == 512;
+    if (layout == GGML_METAL_WEIGHT_PLAIN || (!kv && !router && !shared && layout != ggml_metal_weight_layout_for(t))) {
         return none;
     }
     const char * name  = layout == GGML_METAL_WEIGHT_Q6_STRIPED ? "kernel_pack_q6_striped" : "kernel_pack_q4_rows";
+    if (planes) {
+        name = "clover_pack_planes";
+    }
+    if (layout == GGML_METAL_WEIGHT_Q4_OUT8) {
+        name = "clover_pack_out8";
+    }
+    if (router) {
+        name = "clover_pack_router";
+    }
+    if (kv) {
+        name = "clover_pack_kv";
+    }
     const bool   panel = layout == GGML_METAL_WEIGHT_F16_PANEL;
     if (panel) {
         name = t->type == GGML_TYPE_Q4_0 ? "panel_from_q4" :
@@ -2153,14 +2184,14 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
         }
         // Format and dimensions distinguish tensors that share the same storage offset.
         const uint64_t identity[] = { (uintptr_t) t->data, (uint64_t) t->ne[0], (uint64_t) t->ne[1], (uint64_t) t->type,
-                                      (uint64_t) layout };
+                                      (uint64_t) layout, (uint64_t) t->ne[2] };
         NSData *       key        = [NSData dataWithBytes:identity length:sizeof(identity)];
         id<MTLBuffer>  result     = buf->weight_tiles[key];
         if (!result && prepare) {
             if (!buf->weight_tiles) {
                 buf->weight_tiles = [NSMutableDictionary new];
             }
-            const size_t  bytes  = panel ? t->ne[0] * ((t->ne[1] + 15) / 16 * 16) * sizeof(uint16_t) : ggml_nbytes(t);
+            const size_t  bytes  = (panel || router || kv) ? t->ne[0] * ((t->ne[1] + 15) / 16 * 16) * sizeof(uint16_t) : ggml_nbytes(t);
             id<MTLDevice> device = ggml_metal_device_get_obj(buf->dev);
             if (bytes > device.maxBufferLength ||
                 bytes + device.currentAllocatedSize > device.recommendedMaxWorkingSetSize) {
@@ -2186,7 +2217,9 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
             ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { result, 0 }, 1);
             ggml_metal_encoder_set_bytes(enc, dims, sizeof(dims), 2);
             const size_t tiles = (t->ne[0] / 32) * (t->ne[1] / 16);
-            if (panel) {
+            if (router || kv) {
+                ggml_metal_encoder_dispatch_threadgroups(enc, bytes / 1024, 1, 1, 32, 1, 1);
+            } else if (panel) {
                 const size_t chunks = bytes / sizeof(uint16_t) / 16;
                 ggml_metal_encoder_dispatch_threadgroups(enc, (chunks + 255) / 256, 1, 1, 256, 1, 1);
             } else {

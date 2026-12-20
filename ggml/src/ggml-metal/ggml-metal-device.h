@@ -329,6 +329,7 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
 bool ggml_metal_is_ssm_conv_histories(const struct ggml_tensor * op);
 bool ggml_metal_is_ssm_conv_bidirectional(const struct ggml_tensor * op);
 
+bool ggml_metal_is_input_panels(const struct ggml_tensor * op);
 bool ggml_metal_is_router_shared_projections(const struct ggml_tensor * op);
 
 bool ggml_metal_clover_active(void);
@@ -340,7 +341,9 @@ bool ggml_metal_is_clover_recurrent(const struct ggml_tensor * op);
 bool ggml_metal_is_clover_routes(const struct ggml_tensor * op);
 bool ggml_metal_is_expert_coreset(const struct ggml_tensor * op);
 
+bool ggml_metal_supports_wide_inputs(ggml_metal_device_t dev);
 int ggml_metal_clover_tail_slot(const struct ggml_tensor * op);
+bool ggml_metal_clover_packed_kv(ggml_metal_device_t dev);
 int ggml_metal_verify_rows(const struct ggml_tensor * op);
 bool ggml_metal_repacked(const struct ggml_tensor * t);
 struct ggml_metal_buffer_id ggml_metal_scale_table(const struct ggml_tensor * t);
@@ -359,7 +362,18 @@ enum ggml_metal_weight_layout {
     GGML_METAL_WEIGHT_Q6_STRIPED,
     GGML_METAL_WEIGHT_Q4_GROUPED,
     GGML_METAL_WEIGHT_Q4_LINEAR,
+    GGML_METAL_WEIGHT_Q4_OUT8,
+    GGML_METAL_WEIGHT_ROUTER,
+    GGML_METAL_WEIGHT_KV,
+    GGML_METAL_WEIGHT_SHARED_PLANES,
 };
+static inline enum ggml_metal_weight_layout ggml_metal_router_layout(int index, bool planes) {
+    if (!planes) {
+        return GGML_METAL_WEIGHT_F16_PANEL;
+    }
+    return index == 1 || index == 2 ? GGML_METAL_WEIGHT_SHARED_PLANES : GGML_METAL_WEIGHT_ROUTER;
+}
+
 enum ggml_metal_weight_layout ggml_metal_weight_layout_for(const struct ggml_tensor * weight);
 struct ggml_metal_buffer_id   ggml_metal_weight_tiles(const struct ggml_tensor *    weight,
                                                       enum ggml_metal_weight_layout layout,

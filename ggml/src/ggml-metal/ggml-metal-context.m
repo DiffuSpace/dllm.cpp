@@ -73,6 +73,7 @@ struct ggml_metal {
 
     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
     id<MTLCommandBuffer> cmd_buf_last;
+    int cascade_offset;
 
     // abort ggml_metal_graph_compute if callback returns true
     ggml_abort_callback abort_callback;
@@ -678,6 +679,33 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
+        // On a single Clover graph, submit the first input projection before
+        // encoding the rest of the initial segment. Keep the original
+        // boundary for the large command buffer on the encoding queue.
+        ctx->cascade_offset = 0;
+        if (ggml_metal_clover_active() && n_cb == 1 && !use_capture && !ctx->abort_callback) {
+            for (int i = 0; i < ctx->n_nodes_0; ++i) {
+                const struct ggml_tensor * op = gf->nodes[i];
+                if (op->op == GGML_OP_CUSTOM && ggml_metal_is_input_panels(op)) {
+                    ++i;
+                    const int end = ctx->n_nodes_0;
+                    id<MTLCommandBuffer> first = [queue commandBufferWithUnretainedReferences];
+                    if (ctx->cmd_bufs[n_cb].obj) {
+                        [ctx->cmd_bufs[n_cb].obj release];
+                    }
+                    ctx->cmd_bufs[n_cb].obj = [first retain];
+                    [ctx->cmd_bufs_ext addObject:first];
+                    [first retain];
+                    ctx->n_nodes_0 = i;
+                    [first enqueue];
+                    ctx->encode_async(n_cb);
+                    ctx->n_nodes_0 = end;
+                    ctx->cascade_offset = i;
+                    break;
+                }
+            }
+        }
+
         // the main thread commits the first few commands immediately
         // cmd_buf[n_cb]
         {
@@ -873,7 +901,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         const int n_nodes_per_cb = ctx->n_nodes_per_cb;
 
-        int idx_start = 0;
+        int idx_start = ctx->cascade_offset;
         int idx_end   = n_nodes_0;
 
         if (cb_idx < n_cb_l) {

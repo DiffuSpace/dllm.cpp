@@ -945,6 +945,81 @@ static void multi_panel_cpu(ggml_tensor * dst, int ith, int nth, void *) {
     }
 }
 
+static void input_panels_cpu(ggml_tensor * dst, int ith, int nth, void *) {
+    const auto * x = dst->src[0];
+    float weights[2048];
+    size_t offset = 0;
+    for (int part = 1; part <= 4 && dst->src[part]; ++part) {
+        const auto * w = dst->src[part];
+        for (int r = ith; r < w->ne[1]; r += nth) {
+            const char * raw = (const char *)w->data + r * w->nb[1];
+            ggml_get_type_traits(w->type)->to_float(raw, weights, 2048);
+            for (auto & v : weights) {
+                v = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+            }
+            for (int t = 0; t < 16; ++t) {
+                auto * in = (const float *)((const char *)x->data + t * x->nb[1]);
+                float sum = 0;
+                for (int j = 0; j < 2048; ++j) {
+                    sum += weights[j] * in[j];
+                }
+                ((float *)dst->data)[offset + t * w->ne[1] + r] = sum;
+            }
+        }
+        offset += 16 * w->ne[1];
+    }
+}
+
+bool ggml_metal_is_input_panels(const ggml_tensor * op) {
+    ggml_custom_op_params params;
+    memcpy(&params, op->op_params, sizeof(params));
+    return op->op == GGML_OP_CUSTOM && params.fun == input_panels_cpu;
+}
+
+bool ggml_metal_clover_packed_kv(ggml_metal_device_t dev) {
+    return ggml_metal_clover_active() &&
+           ggml_metal_supports_wide_inputs(dev) && ggml_metal_device_supports_kernel(dev, "clover_pack_kv", 32) &&
+           ggml_metal_device_supports_kernel(dev, "clover_packed_attn16", 64) &&
+           ggml_metal_device_supports_kernel(dev, "clover_packed_attn8", 64);
+}
+
+static ggml_tensor * clover_input_panels(ggml_context * ctx, ggml_tensor * x, ggml_tensor * main_w, ggml_tensor * aux,
+                                         ggml_tensor * small0, ggml_tensor * small1) {
+    if (!ggml_is_matrix(x) || x->ne[0] != 2048 || x->ne[1] != 16 || x->type != GGML_TYPE_F32 ||
+        x->nb[0] != sizeof(float) || ggml_is_transposed(x) || x->nb[1] % 4 || x->nb[1] / 4 > INT32_MAX || !main_w ||
+        !main_w->buffer || !ggml_backend_buffer_is_metal(main_w->buffer)) {
+        return nullptr;
+    }
+    auto device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(main_w->buffer));
+    if (!device) {
+        return nullptr;
+    }
+    auto metal = (ggml_metal_device_t)device->context;
+    if (!ggml_metal_device_get_props(metal)->has_tensor ||
+        !ggml_metal_device_supports_kernel(metal, "clover_slab_inputs", 32)) {
+        return nullptr;
+    }
+    ggml_tensor * args[] = {x, main_w, aux, small0, small1};
+    const bool attention = small0 && !small1;
+    const int rows[] = {8192, attention ? 512 : 4096, attention ? 512 : 32, 32};
+    const int count = small1 ? 4 : small0 ? 3 : 2;
+    int width = 0;
+    for (int i = 0; i < count; ++i) {
+        auto * w = args[i + 1];
+        const auto layout = i == 0                                            ? GGML_METAL_WEIGHT_Q4_GROUPED
+                            : i == 1 && !attention                            ? GGML_METAL_WEIGHT_Q4_LINEAR
+                            : attention && ggml_metal_clover_packed_kv(metal) ? GGML_METAL_WEIGHT_KV
+                                                                              : GGML_METAL_WEIGHT_F16_PANEL;
+        if (!w || !w->buffer || w->type != GGML_TYPE_Q4_0 || w->ne[0] != 2048 || w->ne[1] != rows[i] ||
+            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) != device ||
+            !ggml_metal_weight_tiles(w, layout, true).metal) {
+            return nullptr;
+        }
+        width += rows[i];
+    }
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, width, 16, 1, 1, args, count + 1, input_panels_cpu, 1, nullptr);
+}
+
 bool ggml_metal_is_router_shared_projections(const ggml_tensor * op) {
     if (op->op != GGML_OP_CUSTOM) {
         return false;
@@ -979,6 +1054,12 @@ static ggml_tensor * clover_multi_panel(ggml_context * ctx,
     if (!input_shape || !f32_rows || !stride_fits) {
         return nullptr;
     }
+    const bool planes = ggml_metal_clover_active();
+    if (planes && (!ggml_metal_device_supports_kernel(metal, "clover_shared_planes", 64) ||
+                   !ggml_metal_device_supports_kernel(metal, "clover_pack_planes", 32) ||
+                   !ggml_metal_device_supports_kernel(metal, "clover_pack_router", 32))) {
+        return nullptr;
+    }
     const int rows[] = { 256, 512, 512, 1 };
     const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, GGML_TYPE_F32 };
     for (int i = 0; i < 4; ++i) {
@@ -990,7 +1071,10 @@ static ggml_tensor * clover_multi_panel(ggml_context * ctx,
             return nullptr;
         }
         if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) != device ||
-            !ggml_metal_weight_tiles(w, GGML_METAL_WEIGHT_F16_PANEL, true).metal) {
+            !ggml_metal_weight_tiles(w,
+                                     ggml_metal_router_layout(i, planes),
+                                     true)
+                     .metal) {
             return nullptr;
         }
     }
@@ -1584,6 +1668,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
         }
         if (strcmp(name, "ggml_gated_delta_net_bind_batch") == 0) {
             return (void *) clover_bind_batch;
+        }
+        if (strcmp(name, "clover_input_panels") == 0) {
+            return (void *)clover_input_panels;
         }
         if (strcmp(name, "clover_draft_layout") == 0) {
             return (void *)clover_draft_layout;

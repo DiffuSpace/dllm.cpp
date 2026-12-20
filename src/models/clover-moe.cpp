@@ -505,6 +505,24 @@ ggml_tensor * llama_model_clover_moe::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, ggml_silu(ctx0, gate));
 }
 
+// Each projection occupies a contiguous [channels, 16] region. Views are
+// intentionally separate so downstream kernels keep their native strides.
+static ggml_tensor * input_panels(ggml_context * ctx, ggml_backend_dev_t dev, ggml_tensor * x, ggml_tensor * w,
+                                  ggml_tensor * aux, ggml_tensor * small0, ggml_tensor * small1) {
+    if (!dev || x->ne[1] != 16) {
+        return nullptr;
+    }
+    using fn = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+                                 ggml_tensor *);
+    auto make = reinterpret_cast<fn>(
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "clover_input_panels"));
+    return make ? make(ctx, x, w, aux, small0, small1) : nullptr;
+}
+
+static ggml_tensor * input_panel_view(ggml_context * ctx, ggml_tensor * panels, int rows, int offset) {
+    return ggml_view_2d(ctx, panels, rows, 16, rows * sizeof(float), offset * 16 * sizeof(float));
+}
+
 ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * cur,
@@ -515,7 +533,15 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
 
     const auto & layer = model.layers[il];
     ggml_tensor * Qcur_full, * Kcur, * Vcur;
-    if (model.packed[il].attention && loras->empty() && !layer.wq_s && !layer.wk_s && !layer.wv_s) {
+    auto * panels = !model.packed[il].attention && loras->empty() && !layer.wq_s && !layer.wk_s && !layer.wv_s &&
+                                    ubatch.n_seqs == 1 && layer.wv
+                            ? input_panels(ctx0, model.dev_layer(il), cur, layer.wq, layer.wk, layer.wv, nullptr)
+                            : nullptr;
+    if (panels) {
+        Qcur_full = input_panel_view(ctx0, panels, 8192, 0);
+        Kcur = input_panel_view(ctx0, panels, 512, 8192);
+        Vcur = input_panel_view(ctx0, panels, 512, 8704);
+    } else if (model.packed[il].attention && loras->empty() && !layer.wq_s && !layer.wk_s && !layer.wv_s) {
         auto * projection = build_lora_mm(model.packed[il].attention, cur);
         int64_t offset = 0;
         Qcur_full = projection_slice(ctx0, projection, layer.wq->ne[1], offset);
@@ -606,7 +632,22 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
 
     const auto & layer = model.layers[il];
     ggml_tensor * qkv_mixed, * z, * beta, * alpha;
-    if (model.packed[il].recurrent && loras->empty() && !layer.wqkv_s && !layer.wqkv_gate_s &&
+    const bool causal = cparams.causal_attn;
+    auto * panels = !model.packed[il].recurrent && loras->empty() && !layer.wqkv_s && !layer.wqkv_gate_s &&
+                                    !layer.ssm_beta_s && !layer.ssm_alpha_s && n_seqs == 1 && n_seq_tokens == 16 &&
+                                    num_v_heads == 32 && layer.ssm_beta && layer.ssm_alpha
+                            ? input_panels(ctx0, model.dev_layer(il), cur, layer.wqkv, layer.wqkv_gate,
+                                           causal ? layer.ssm_beta : nullptr, causal ? layer.ssm_alpha : nullptr)
+                            : nullptr;
+    if (panels) {
+        qkv_mixed = ggml_reshape_3d(ctx0, input_panel_view(ctx0, panels, 8192, 0), 8192, 16, 1);
+        z = input_panel_view(ctx0, panels, 4096, 8192);
+        cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+        cb(z, "z", il);
+        // Masked preview does not consume the two causal projections.
+        beta = causal ? input_panel_view(ctx0, panels, 32, 12288) : build_lora_mm(layer.ssm_beta, cur);
+        alpha = causal ? input_panel_view(ctx0, panels, 32, 12320) : build_lora_mm(layer.ssm_alpha, cur);
+    } else if (model.packed[il].recurrent && loras->empty() && !layer.wqkv_s && !layer.wqkv_gate_s &&
             !layer.ssm_beta_s && !layer.ssm_alpha_s) {
         auto * projection = build_lora_mm(model.packed[il].recurrent, cur);
         int64_t offset = 0;
