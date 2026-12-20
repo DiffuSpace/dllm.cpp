@@ -19,6 +19,7 @@ struct llama_cparams {
 
     // 0 = use hparams.n_expert_used. Runtime top-k for MoE (prefill vs decode).
     int32_t  n_expert_used = 0;
+    bool clover_repacked = false; // Packed and ordinary expert weights require different graphs.
 
     float rope_freq_base;
     float rope_freq_scale;

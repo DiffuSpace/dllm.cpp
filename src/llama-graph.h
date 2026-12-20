@@ -707,6 +707,7 @@ struct llm_graph_params {
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.causal_attn == other.cparams.causal_attn &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
+            cparams.clover_repacked == other.cparams.clover_repacked &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -759,6 +760,8 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    // Graph-local route count and valid rows for expert dispatch.
+    int clover_verify_args[2] = {6, 16}; // route count and live rows
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm

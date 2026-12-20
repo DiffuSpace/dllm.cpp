@@ -62,6 +62,8 @@ struct llama_context {
 
     ggml_backend_sched_t get_sched() const;
 
+    void set_clover_repacked(bool packed) { cparams.clover_repacked = packed; }
+
     uint32_t n_ctx()     const;
     uint32_t n_ctx_seq() const;
     uint32_t n_batch()   const;

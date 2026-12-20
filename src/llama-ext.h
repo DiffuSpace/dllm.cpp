@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <vector>
 
 // Private to the single-model self-speculation executable. Create the
 // session before its rollback context, and destroy it after the context.
@@ -18,6 +19,19 @@ struct LLAMA_API llama_clover_session {
     llama_clover_session & operator=(const llama_clover_session &) = delete;
 
     ggml_backend_reg_t reg = nullptr;
+};
+
+struct LLAMA_API llama_clover_request {
+    llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg);
+    ~llama_clover_request();
+    llama_clover_request(const llama_clover_request &) = delete;
+    llama_clover_request & operator=(const llama_clover_request &) = delete;
+    void restore();
+
+private:
+    llama_context * ctx;
+    std::vector<const ggml_tensor *> weights;
+    bool (*convert)(const ggml_tensor * const *, int, bool) = nullptr;
 };
 
 // A consumer that returns true has handled the entire logits tensor. Otherwise

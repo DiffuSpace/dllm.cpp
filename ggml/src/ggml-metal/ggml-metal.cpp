@@ -1294,8 +1294,84 @@ static ggml_tensor * clover_routes(ggml_backend_dev_t device, ggml_context * ctx
     return out;
 }
 
-// The scratch layout is private to the Metal kernels. Only create these nodes
-// when the two existing routed branches use the supported Metal sum operation.
+[[noreturn]] static void experts_metal_only(ggml_tensor *, int, int, void *) { GGML_ABORT("Clover experts require Metal"); }
+
+int ggml_metal_expert_width(const ggml_tensor * op) {
+    if (op->op != GGML_OP_CUSTOM) {
+        return 0;
+    }
+    ggml_custom_op_params params;
+    memcpy(&params, op->op_params, sizeof(params));
+    return params.fun == experts_metal_only ? *static_cast<const int *>(params.userdata) : 0;
+}
+
+int ggml_metal_verify_rows(const ggml_tensor * op) {
+    if (!op || ggml_metal_expert_width(op) != 6) {
+        return 16;
+    }
+    ggml_custom_op_params params;
+    memcpy(&params, op->op_params, sizeof(params));
+    const int rows = static_cast<const int *>(params.userdata)[1];
+    GGML_ASSERT(rows > 0 && rows <= 16);
+    return rows;
+}
+
+static bool clover_build_experts(ggml_context * ctx, ggml_tensor * sum, int * live) {
+    static int draft[2] = {1, 16};
+    const int routes = live ? 6 : 8;
+    if ((live && live[0] != 6) || !sum || !ggml_metal_is_moe_sum(sum)) {
+        return false;
+    }
+    struct branch {
+        ggml_tensor * ids;
+        ggml_tensor * input;
+        ggml_tensor * gate;
+        ggml_tensor * up;
+        ggml_tensor * down;
+    } b;
+    auto inspect = [](ggml_tensor * sum, int routes, branch & out) {
+        auto * down = sum->src[0];
+        if (down->op != GGML_OP_MUL_MAT_ID || down->ne[1] != routes || down->src[1]->op != GGML_OP_GLU ||
+            ggml_get_glu_op(down->src[1]) != GGML_GLU_OP_SWIGLU) {
+            return false;
+        }
+        auto * gate = down->src[1]->src[0];
+        auto * up = down->src[1]->src[1];
+        if (!up || up->op != GGML_OP_MUL_MAT_ID || gate->op != GGML_OP_MUL_MAT_ID || up->src[1] != gate->src[1] ||
+            up->src[2] != gate->src[2] || up->src[2] != down->src[2]) {
+            return false;
+        }
+        out = {down->src[2], up->src[1], gate->src[0], up->src[0], down->src[0]};
+        for (auto * w : {out.gate, out.up, out.down}) {
+            if (w->type != GGML_TYPE_Q4_0 || !ggml_is_contiguous(w) || w->ne[2] != 256 ||
+                w->ne[0] != (w == out.down ? 512 : 2048) || w->ne[1] != (w == out.down ? 2048 : 512)) {
+                return false;
+            }
+        }
+        return out.input->type == GGML_TYPE_F32 && out.input->ne[1] == 1 && ggml_is_contiguous(out.input) &&
+               out.ids->type == GGML_TYPE_I32 && out.ids->nb[0] == 4 && out.ids->nb[1] % 4 == 0;
+    };
+    if (!inspect(sum, routes, b) || !ggml_metal_repacked(b.gate) || !ggml_metal_repacked(b.up) ||
+        !ggml_metal_repacked(b.down)) {
+        return false;
+    }
+    auto node = [&](ggml_type type, int rows, int cols, std::initializer_list<ggml_tensor *> sources) {
+        ggml_tensor * args[4];
+        std::copy(sources.begin(), sources.end(), args);
+        return ggml_custom_4d(ctx, type, rows, cols, 1, 1, args, int(sources.size()), experts_metal_only, 1,
+                              live ? live : draft);
+    };
+    // Slots stay in token/route order, preserving the weighted sum.
+    const int slots = 16 * routes;
+    auto * table = node(GGML_TYPE_I32, live ? 262 : 264 + 4 * 128, 1, {b.ids});
+    auto * x = node(GGML_TYPE_F32, 2048 / 16 * 17, 16, {b.input});
+    auto * gu = node(GGML_TYPE_F32, 512, slots * 2, {b.gate, x, table, b.up});
+    auto * y = node(GGML_TYPE_F32, 544, slots, {gu});
+    auto * down = node(GGML_TYPE_F32, 2048, slots, {b.down, y, table});
+    sum->src[0] = ggml_view_3d(ctx, down, 2048, routes, 16, down->nb[1], routes * down->nb[1], 0);
+    return true;
+}
+
 static ggml_tensor * ggml_moe_sum(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * weights) {
     const auto used = experts->ne[1];
     const bool block = experts->ne[0] == 2048 && (used == 6 || used == 8) && experts->ne[2] == 16 && experts->ne[3] == 1;
@@ -1500,6 +1576,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
         return (void *) clover_prepare;
     }
     if (clover_private) {
+        if (strcmp(name, "clover_repack_experts") == 0) {
+            return (void *)ggml_metal_repack_experts;
+        }
         if (strcmp(name, "ggml_gated_delta_net_replay_batch") == 0) {
             return (void *) clover_replay_batch;
         }
@@ -1514,6 +1593,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
         }
         if (strcmp(name, "clover_routes") == 0) {
             return (void *)clover_routes;
+        }
+        if (strcmp(name, "clover_build_experts") == 0) {
+            return (void *)clover_build_experts;
         }
     }
 

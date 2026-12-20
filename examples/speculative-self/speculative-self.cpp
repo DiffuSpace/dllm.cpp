@@ -69,7 +69,8 @@ static json generate(llama_context *                  ctx,
                      const std::vector<llama_token> & prompt,
                      int                              limit,
                      const common_params_spec_self &  opt,
-                     const common_params_sampling &   sampling) {
+                     const common_params_sampling &   sampling,
+                     ggml_backend_reg_t               reg) {
     const int  width          = opt.width;
     const int  verify_experts = opt.verify_experts;
     const bool exact          = opt.exact;
@@ -101,6 +102,9 @@ static json generate(llama_context *                  ctx,
     // At the start of each round, the cache holds positions [0, pos). The token at pos (pending)
     // has already been emitted and will be the first input to the next decode.
     int  pending = best(llama_get_logits_ith(ctx, -1), nv);
+    // Use the private layout only when a complete last block fits.
+    const bool fits = pos + int64_t(limit) + width <= llama_n_ctx_seq(ctx);
+    llama_clover_request request(ctx, fits ? reg : nullptr);
     auto emit    = [&](int t) {
         generated.push_back(t);
         penalties.accept(t);
@@ -146,7 +150,8 @@ static json generate(llama_context *                  ctx,
             }
         }
     }
-    return {
+    request.restore();
+    json result = {
         { "verify_experts", verify_experts },
         { "width", width },
         { "rollback", rollback },
@@ -170,6 +175,7 @@ static json generate(llama_context *                  ctx,
         { "commit_s", commit_s },
         { "eos", llama_vocab_is_eog(vocab, generated.back()) }
     };
+    return result;
 }
 
 int main(int argc, char ** argv) try {
@@ -248,7 +254,7 @@ int main(int argc, char ** argv) try {
         const json requests = json::parse(input);
         for (const auto & r : requests) {
             auto result = generate(ctx, vocab, r.at("tokens").get<std::vector<llama_token>>(),
-                                   r.at("request").at("max_tokens").get<int>(), opt, params.sampling);
+                                   r.at("request").at("max_tokens").get<int>(), opt, params.sampling, clover);
             if (r.contains("dataset_index")) {
                 result["dataset_index"] = r.at("dataset_index");
             }
@@ -259,7 +265,8 @@ int main(int argc, char ** argv) try {
             throw std::runtime_error("provide a prompt with -p or set SPEC_SELF_REQUESTS");
         }
         const int  limit  = params.n_predict < 0 ? int(llama_n_ctx_seq(ctx)) : params.n_predict;
-        const auto result = generate(ctx, vocab, common_tokenize(vocab, params.prompt, true, true), limit, opt, params.sampling);
+        const auto result = generate(ctx, vocab, common_tokenize(vocab, params.prompt, true, true), limit, opt,
+                                     params.sampling, clover);
         std::cout << result.at("text").get<std::string>() << '\n';
         if (results.is_open()) {
             results << result.dump() << '\n';

@@ -341,6 +341,11 @@ bool ggml_metal_is_clover_routes(const struct ggml_tensor * op);
 bool ggml_metal_is_expert_coreset(const struct ggml_tensor * op);
 
 int ggml_metal_clover_tail_slot(const struct ggml_tensor * op);
+int ggml_metal_verify_rows(const struct ggml_tensor * op);
+bool ggml_metal_repacked(const struct ggml_tensor * t);
+struct ggml_metal_buffer_id ggml_metal_scale_table(const struct ggml_tensor * t);
+bool ggml_metal_repack_experts(const struct ggml_tensor * const * weights, int n, bool inverse);
+int ggml_metal_expert_width(const struct ggml_tensor * op);
 bool ggml_metal_is_moe_sum(const struct ggml_tensor * op);
 
 struct ggml_backend_buffer;

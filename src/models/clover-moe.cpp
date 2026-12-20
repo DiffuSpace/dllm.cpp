@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-ext.h"
+#include "llama-context.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
 #include <algorithm>
@@ -46,6 +47,38 @@ llama_clover_session::~llama_clover_session() {
         auto prepare = reinterpret_cast<clover_prepare_t>(ggml_backend_reg_get_proc_address(reg, "clover_prepare"));
         prepare(nullptr);
     }
+}
+
+llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg) : ctx(ctx) {
+    if (!reg || !ctx->get_cparams().flash_attn) {
+        return;
+    }
+    const auto pack = reinterpret_cast<decltype(convert)>(ggml_backend_reg_get_proc_address(reg, "clover_repack_experts"));
+    if (pack) {
+        for (const auto & layer : llama_get_model(ctx)->layers) {
+            weights.push_back(layer.ffn_down_exps);
+            weights.push_back(layer.ffn_gate_exps);
+            weights.push_back(layer.ffn_up_exps);
+        }
+        llama_synchronize(ctx);
+        if (pack(weights.data(), int(weights.size()), false)) {
+            convert = pack;
+            ctx->set_clover_repacked(true);
+        }
+    }
+}
+
+void llama_clover_request::restore() {
+    if (convert) {
+        llama_synchronize(ctx);
+        GGML_ASSERT(convert(weights.data(), int(weights.size()), true));
+        ctx->set_clover_repacked(false);
+        convert = nullptr;
+    }
+}
+
+llama_clover_request::~llama_clover_request() {
+    restore();
 }
 
 static ggml_tensor * projection_slice(ggml_context * ctx, ggml_tensor * projection, int64_t rows, int64_t & offset) {
@@ -895,6 +928,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
 
     ggml_tensor *router_logits = nullptr, *shared_value = nullptr, *shared_gate = nullptr;
     const auto & layer = model.layers[il];
+    const int64_t routes = n_expert_used;
     const bool single_block = cur->ne[1] == 16 && ubatch.n_seqs == 1;
     const bool unscaled = !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s;
     if (single_block && loras->empty() && unscaled && layer.ffn_gate_inp_shexp && layer.ffn_down_shexp) {
@@ -912,7 +946,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             shared_value  = ggml_mul_mat(ctx0, layer.ffn_down_shexp, ggml_swiglu(ctx0, gu));
         }
     }
-    if (!cparams.causal_attn && hparams.expert_block_coreset_top_p > 0.0f) {
+    if ((!cparams.causal_attn) && hparams.expert_block_coreset_top_p > 0.0f) {
         // Single-request preview: retain the smallest block-wide expert coreset
         // whose accumulated per-token top-k probability mass reaches top_p.
         GGML_ASSERT(ubatch.n_seqs == 1);
@@ -921,10 +955,10 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
         }
         cb(router_logits, "clover_coreset_logits", il);
         auto * probs    = ggml_soft_max(ctx0, router_logits);
-        auto * ids      = ggml_argsort_top_k(ctx0, router_logits, n_expert_used);
+        auto * ids      = ggml_argsort_top_k(ctx0, router_logits, routes);
         ggml_tensor * masked   = nullptr;
         auto *        device   = model.dev_layer(il);
-        if (device && n_expert == 256 && n_expert_used == 8 && cur->ne[1] == 16) {
+        if (device && n_expert == 256 && routes == 8 && cur->ne[1] == 16) {
             using make_t = ggml_tensor * (*)(ggml_backend_dev_t, ggml_context *, ggml_tensor *, ggml_tensor *,
                                              ggml_tensor *, float);
             auto make    = reinterpret_cast<make_t>(
@@ -939,8 +973,8 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             auto * selected = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_expert, cur->ne[1]), ids);
             auto * shape    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_expert);
             auto * mass =
-                ggml_get_rows_back(ctx0, ggml_reshape_2d(ctx0, selected, 1, n_expert_used * cur->ne[1]),
-                                   ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), n_expert_used * cur->ne[1]), shape);
+                ggml_get_rows_back(ctx0, ggml_reshape_2d(ctx0, selected, 1, routes * cur->ne[1]),
+                                   ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), routes * cur->ne[1]), shape);
             mass         = ggml_reshape_1d(ctx0, mass, n_expert);
             mass         = ggml_div(ctx0, mass, ggml_clamp(ctx0, ggml_sum_rows(ctx0, mass), 1e-9f, INFINITY));
             auto * order = ggml_argsort(ctx0, mass, GGML_SORT_ORDER_DESC);
@@ -966,7 +1000,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
             nullptr,
-            n_expert, n_expert_used,
+            n_expert, routes,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
@@ -974,6 +1008,14 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
+    const bool verifier = cparams.causal_attn && routes == 6;
+    const bool masked = !cparams.causal_attn && routes == 8;
+    if (cparams.clover_repacked && (verifier || masked) && single_block) {
+        using make_t = bool (*)(ggml_context *, ggml_tensor *, int *);
+        auto * reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
+        auto make = reinterpret_cast<make_t>(ggml_backend_reg_get_proc_address(reg, "clover_build_experts"));
+        GGML_ASSERT(make && make(ctx0, moe_out, verifier ? res->clover_verify_args : nullptr));
+    }
     cb(moe_out, "ffn_moe_out", il);
 
     if (model.layers[il].ffn_up_shexp != nullptr) {
