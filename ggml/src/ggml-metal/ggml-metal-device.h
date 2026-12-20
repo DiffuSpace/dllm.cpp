@@ -335,9 +335,12 @@ bool ggml_metal_clover_active(void);
 bool ggml_metal_set_clover_active(bool active);
 float clover_coreset_threshold(const struct ggml_tensor * op);
 
+bool ggml_metal_is_draft_layout(const struct ggml_tensor * op);
+bool ggml_metal_is_clover_recurrent(const struct ggml_tensor * op);
 bool ggml_metal_is_clover_routes(const struct ggml_tensor * op);
 bool ggml_metal_is_expert_coreset(const struct ggml_tensor * op);
 
+int ggml_metal_clover_tail_slot(const struct ggml_tensor * op);
 bool ggml_metal_is_moe_sum(const struct ggml_tensor * op);
 
 struct ggml_backend_buffer;

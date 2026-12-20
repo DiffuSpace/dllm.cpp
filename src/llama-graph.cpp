@@ -377,6 +377,24 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->s_copy(i);
         }
+
+        // Rebind on every invocation, including cached graphs. s_copy() consumes
+        // the rollback index, so reuse the value also read by the convolution.
+        for (ggml_tensor * view : state_views) {
+            auto * bank = view->view_src;
+            GGML_ASSERT(n_rs == 1 && data[0] >= 0 && data[0] <= 16 && (bank->ne[1] == 17 || bank->ne[1] == 18));
+            GGML_ASSERT(ggml_nbytes(view) == bank->nb[1]);
+            const size_t offset = data[0] * bank->nb[1];
+            view->view_offs = offset;
+            view->data = static_cast<char *>(bank->data) + offset;
+            if (view->op == GGML_OP_VIEW) {
+                memcpy(view->op_params, &offset, sizeof(offset));
+            }
+        }
+    }
+    // Rebind only after the views point at this decode's starting state.
+    if (batch) {
+        bind_batch(batch_ops.data(), batch_ops.size(), &batch->saved, &batch->origin);
     }
 }
 

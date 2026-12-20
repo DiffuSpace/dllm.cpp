@@ -247,6 +247,17 @@ public:
 
 class llm_graph_input_rs : public llm_graph_input_i {
 public:
+    std::vector<ggml_tensor *> state_views;
+    // Rollback may outlive the graph. Keep persistent banks and slot indices
+    // in the callback, and leave graph nodes on the input object.
+    struct replay_batch {
+        std::vector<ggml_tensor *> banks;
+        int saved, origin;
+    };
+    std::shared_ptr<replay_batch> batch;
+    std::vector<ggml_tensor *> batch_ops;
+    using bind_t = void (*)(ggml_tensor * const *, size_t, int *, int *);
+    bind_t bind_batch = nullptr;
     std::vector<std::function<void(int)>> replay; // materialize a rollback slot for each compact layer
 
     llm_graph_input_rs(const llama_memory_recurrent_context * mctx) : mctx(mctx) {}

@@ -9,9 +9,20 @@
 #include "ggml-metal-device.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <algorithm>
 #include <limits>
 #include <cmath>
+
+static int clover_attention_rows(const ggml_tensor * op) {
+    return op->op_params[4] == GGML_HINT_PREFIX_16 && op->op_params[5] > 0 && op->op_params[5] < 16 ? op->op_params[5]
+                                                                                                    : 16;
+}
+
+// Both graph input binding and kernel selection use the same per-invocation hint.
+int ggml_metal_clover_tail_slot(const ggml_tensor * op) {
+    return 16 - clover_attention_rows(op);
+}
 
 static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
     if (!t) {
@@ -161,10 +172,17 @@ struct ggml_metal_op {
         }
         const auto * result = node(i);
         const auto dst = ggml_metal_get_buffer_id(copy);
-        for (int j = 0; j < 3; ++j) {
+        for (int j = 0; j < (result->src[3] ? 7 : 3); ++j) {
             const auto src = ggml_metal_get_buffer_id(result->src[j]);
             if (src.metal == dst.metal && src.offs < dst.offs + history_bytes &&
                 dst.offs < src.offs + ggml_nbytes(result->src[j])) {
+                // The in-place variant reads one slot and owns all 16 time steps for each channel.
+                const size_t row = 3 * 8192 * sizeof(float);
+                if (j == 0 && result->src[3] && ggml_nbytes(result->src[0]) == row && src.offs >= dst.offs &&
+                    (src.offs - dst.offs) % row == 0 &&
+                    ggml_metal_device_supports_kernel(dev, "clover_conv_inplace", 512)) {
+                    continue;
+                }
                 return false;
             }
         }
@@ -419,15 +437,30 @@ static int ggml_metal_op_short_conv(ggml_metal_op_t ctx, int idx) {
         if (direct && !ggml_metal_op_concurrency_check(ctx, histories)) {
             ggml_metal_op_concurrency_reset(ctx);
         }
-        const char * name = "kernel_ssm_conv_histories";
+        const bool prepare = node->src[3] != nullptr;
+        const int inputs = prepare ? 7 : 3;
+        const auto src = ggml_metal_get_buffer_id(node->src[0]);
+        const auto dst = ggml_metal_get_buffer_id(histories);
+        const bool inplace = direct && prepare && src.metal == dst.metal && src.offs >= dst.offs &&
+                             src.offs - dst.offs < ggml_nbytes(histories);
+        const char * name = inplace   ? "clover_conv_inplace"
+                            : prepare ? "clover_conv_verify"
+                                      : "kernel_ssm_conv_histories";
         ggml_metal_encoder_set_pipeline(ctx->enc,
                                         ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr));
-        for (int i = 0; i < 3; ++i) {
+        for (int i = inplace ? 1 : 0; i < inputs; ++i) {
             ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[i]), i);
         }
-        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), 3);
-        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(histories), 4);
-        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 8192 / 64, 1, 1, 64, 1, 1);
+        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), inputs);
+        ggml_metal_encoder_set_buffer(ctx->enc, dst, inputs + 1);
+        if (inplace) {
+            uint32_t slot = (src.offs - dst.offs) / (3 * 8192 * sizeof(float));
+            ggml_metal_encoder_set_bytes(ctx->enc, &slot, sizeof(slot), 0);
+            ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 65, 1, 1, 512, 1, 1);
+            return 2;
+        }
+        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, prepare ? 65 : 8192 / 64, prepare ? 16 : 1, 1,
+                                                 prepare ? 32 : 64, 1, 1);
         return direct ? 2 : 1;
     }
     GGML_ASSERT(ggml_metal_is_ssm_conv_bidirectional(node));
@@ -700,32 +733,67 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             } break;
         case GGML_OP_CUSTOM:
             {
-                if (ggml_metal_is_router_shared_projections(node)) {
+                if (ggml_metal_is_draft_layout(node)) {
+                const bool mix = node->src[5] != nullptr;
+                const bool fused = !mix && node->src[3];
+                const char * name = mix     ? (node->src[1]->ne[0] == 128 ? "clover_mix_values" : "clover_draft_mix")
+                                    : fused ? "clover_conv_draft"
+                                            : "clover_draft_prepare";
+                auto pipe = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+                ggml_metal_encoder_set_pipeline(ctx->enc, pipe);
+                const int inputs = mix ? 6 : fused ? 4 : 1;
+                for (int i = 0; i < inputs; ++i) {
+                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[i]), i);
+                }
+                ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), inputs);
+                if (mix) {
+                    float ratio;
+                    memcpy(&ratio, (const char *)node->op_params + sizeof(ggml_custom_op_params), sizeof(ratio));
+                    ggml_metal_encoder_set_bytes(ctx->enc, &ratio, sizeof(ratio), 7);
+                }
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 32, 16, 1, fused ? 64 : 32, 1, 1);
+            } else if (ggml_metal_is_router_shared_projections(node)) {
                     n_fuse = ggml_metal_op_router_shared_projections(ctx, node);
-                } else if (ggml_metal_is_clover_routes(node)) {
-                    int32_t stage;
-                    memcpy(&stage, (const char *)node->op_params + sizeof(ggml_custom_op_params), sizeof(stage));
-                    const char * name = stage == 3   ? "clover_block_winners"
-                                        : stage == 4 ? "clover_verify_winners"
-                                        : stage == 1 ? "clover_seed_routes"
-                                        : stage == 2 ? "clover_final_routes"
-                                                     : "clover_routes";
-                    ggml_metal_encoder_set_pipeline(ctx->enc,
-                                                    ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr));
-                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[0]), 0);
-                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), 1);
-                    uint32_t dims[] = {uint32_t(node->src[0]->nb[1] / sizeof(float)), uint32_t(node->ne[0])};
-                    ggml_metal_encoder_set_bytes(ctx->enc, dims, sizeof(dims), 2);
-                    if (stage == 3) {
-                        float threshold;
-                        memcpy(&threshold,
-                               (const char *)node->op_params + sizeof(ggml_custom_op_params) + sizeof(stage),
-                               sizeof(threshold));
-                        ggml_metal_encoder_set_bytes(ctx->enc, &threshold, sizeof(threshold), 3);
-                    }
-                    const int threads = stage == 3 ? 512 : stage == 4 ? 32 : 256;
-                    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, stage == 3 ? 1 : 16, 1, 1, threads, 1, 1);
-                    n_fuse = 1;
+                } else if (ggml_metal_is_clover_recurrent(node)) {
+                const bool prepare = node->src[3] != nullptr;
+                const char * name = prepare ? "clover_recurrent_prepare" : "clover_recurrent_gate";
+                auto pipe = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+                ggml_metal_encoder_set_pipeline(ctx->enc, pipe);
+                const int n = prepare ? 5 : 3;
+                for (int i = 0; i < n; ++i) {
+                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[i]), i);
+                }
+                ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), n);
+                if (!prepare) {
+                    float eps;
+                    memcpy(&eps, (const char *)node->op_params + sizeof(ggml_custom_op_params), sizeof(eps));
+                    ggml_metal_encoder_set_bytes(ctx->enc, &eps, sizeof(eps), 4);
+                }
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, prepare ? 65 : 32, 16, 1, 32, 1, 1);
+                n_fuse = 1;
+            } else if (ggml_metal_is_clover_routes(node)) {
+                int32_t stage;
+                memcpy(&stage, (const char *)node->op_params + sizeof(ggml_custom_op_params), sizeof(stage));
+                const char * name = stage == 3   ? "clover_block_winners"
+                                    : stage == 4 ? "clover_verify_winners"
+                                    : stage == 1 ? "clover_seed_routes"
+                                    : stage == 2 ? "clover_final_routes"
+                                                 : "clover_routes";
+                ggml_metal_encoder_set_pipeline(ctx->enc,
+                                                ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr));
+                ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[0]), 0);
+                ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), 1);
+                uint32_t dims[] = {uint32_t(node->src[0]->nb[1] / sizeof(float)), uint32_t(node->ne[0])};
+                ggml_metal_encoder_set_bytes(ctx->enc, dims, sizeof(dims), 2);
+                if (stage == 3) {
+                    float threshold;
+                    memcpy(&threshold, (const char *)node->op_params + sizeof(ggml_custom_op_params) + sizeof(stage),
+                           sizeof(threshold));
+                    ggml_metal_encoder_set_bytes(ctx->enc, &threshold, sizeof(threshold), 3);
+                }
+                const int threads = stage == 3 ? 512 : stage == 4 ? 32 : 256;
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, stage == 3 ? 1 : 16, 1, 1, threads, 1, 1);
+                n_fuse = 1;
                 } else if (ggml_metal_is_expert_coreset(node)) {
                     n_fuse = ggml_metal_op_expert_coreset(ctx, node);
                 } else if (ggml_metal_is_moe_sum(node)) {
@@ -1994,7 +2062,32 @@ static int encode_gated_delta_net(ggml_metal_op_t ctx, int idx, const ggml_tenso
         /*.nb3  =*/ nb3,
     };
 
+    const bool compact = op->src[6] && op->op_params[0] == 1;
+    bool eight = false;
+    bool fold = false;
     bool direct = ctx->use_fusion && ctx->can_store_delta_snapshots(idx);
+    if (compact) {
+        GGML_ASSERT(ne20 == 128 && ne21 == 32 && ne22 == 16 && op->src[6]->ne[1] == 18);
+        args.ne22 = clover_attention_rows(op);
+        const char * name = ggml_metal_clover_tail_slot(op) ? "clover_record_tail" : "clover_record_prefix";
+        // At full width the tail slot is 0 in either compact layout.
+        eight = (args.ne22 == 16 || ggml_metal_clover_tail_slot(op) != 0) &&
+                ggml_metal_device_supports_kernel(ctx->dev, "clover_record_eight", 32);
+        if (eight) {
+            name = "clover_record_eight";
+        }
+        if (op->op_params[6] == 1) {
+            GGML_ASSERT(eight && op->src[5]->view_src == op->src[6]);
+            name = "clover_record_borrow";
+        }
+        if (eight && !direct) {
+            fold = true;
+            name = op->op_params[6] == 1 ? "clover_fold_borrow" : "clover_fold_backup";
+        }
+        pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        GGML_ASSERT(ggml_metal_pipeline_simd_width(pipeline) == 32 &&
+                    ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 128);
+    }
     if (direct) {
         const char * name        = "kernel_gated_delta_net_cache_128";
         auto         specialized = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -2019,10 +2112,15 @@ static int encode_gated_delta_net(ggml_metal_op_t ctx, int idx, const ggml_tenso
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(state),      ida++); // state
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst
 
-    if (direct) {
-        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(ctx->node(idx + 1)), ida++);
-        ggml_metal_encoder_dispatch_threadgroups(enc, 8, ne21, 1, 32, 4, 1);
-        return 2;
+    if (direct || compact) {
+        auto * bank = compact ? op->src[6] : ctx->node(idx + 1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(bank), ida++);
+        ggml_metal_encoder_dispatch_threadgroups(enc, eight && !fold ? 16 : 8, ne21, 1, 32,
+                                                 fold    ? 2
+                                                 : eight ? 1
+                                                         : 4,
+                                                 1);
+        return compact ? 1 : 2;
     }
     const int nsg = pipeline.nsg;
 

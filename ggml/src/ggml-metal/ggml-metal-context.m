@@ -929,3 +929,30 @@ bool ggml_metal_supports_family(ggml_metal_t ctx, int family) {
 void ggml_metal_capture_next_compute(ggml_metal_t ctx) {
     ctx->capture_compute = 1;
 }
+
+// Reconstruct the committed prefix on the same queue as model execution.
+void ggml_metal_replay_states(ggml_metal_t ctx, struct ggml_tensor * const * banks, size_t n, int slot, int origin) {
+    GGML_ASSERT(slot > 0 && slot <= 16 && origin >= 0 && origin <= 16 && n > 0);
+    @autoreleasepool {
+        const char * name = "clover_replay_eight";
+        struct ggml_metal_pipeline_with_params p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, NULL);
+        GGML_ASSERT(p.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(p) >= 128);
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        // Each dispatch owns a disjoint recurrent layer bank.
+        ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd, true);
+        ggml_metal_encoder_set_pipeline(enc, p);
+        uint32_t slots[] = {(uint32_t)slot, (uint32_t)origin};
+        ggml_metal_encoder_set_bytes(enc, slots, sizeof(slots), 1);
+        for (size_t i = 0; i < n; ++i) {
+            GGML_ASSERT(banks[i]->ne[0] == 32 * 128 * 128 && banks[i]->ne[1] == 18);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(banks[i]), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 256, 1, 1, 64, 1, 1);
+        }
+        ggml_metal_encoder_end_encoding(enc);
+        ggml_metal_encoder_free(enc);
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        GGML_ASSERT(cmd.status == MTLCommandBufferStatusCompleted);
+    }
+}

@@ -1185,6 +1185,19 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (ggml_metal_is_router_shared_projections(op)) {
                 return dev->props.has_tensor && ggml_metal_device_supports_kernel(dev, "kernel_clover_multi_panel", 32);
             }
+            if (ggml_metal_is_draft_layout(op)) {
+                if (op->src[5]) {
+                    return ggml_metal_device_supports_kernel(
+                            dev, op->src[1]->ne[0] == 128 ? "clover_mix_values" : "clover_draft_mix", 32);
+                }
+                return op->src[3] ? ggml_metal_device_supports_kernel(dev, "clover_conv_draft", 64)
+                                  : ggml_metal_device_supports_kernel(dev, "clover_draft_prepare", 32);
+            }
+            if (ggml_metal_is_clover_recurrent(op)) {
+                return has_simdgroup_reduction &&
+                       ggml_metal_device_supports_kernel(
+                               dev, op->src[3] ? "clover_recurrent_prepare" : "clover_recurrent_gate", 32);
+            }
             if (ggml_metal_is_clover_routes(op)) {
                 return has_simdgroup_reduction && ggml_metal_device_supports_kernel(dev, "clover_routes", 256);
             }
@@ -1194,7 +1207,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (ggml_metal_is_moe_sum(op)) {
                 return ggml_metal_device_supports_kernel(dev, "kernel_moe_sum", 128);
             }
-            return ggml_metal_is_ssm_conv_histories(op) || ggml_metal_is_ssm_conv_bidirectional(op);
+            if (ggml_metal_is_ssm_conv_histories(op)) {
+                return !op->src[3] || ggml_metal_device_supports_kernel(dev, "clover_conv_verify", 32);
+            }
+            return ggml_metal_is_ssm_conv_bidirectional(op);
 
         case GGML_OP_GET_ROWS_BACK:
             {

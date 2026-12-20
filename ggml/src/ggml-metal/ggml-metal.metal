@@ -10845,6 +10845,102 @@ kernel void kernel_get_rows_back_scalar(constant int2 & counts,
     sums[expert] = sum;
 }
 
+template <typename V> inline V clover_fold_pair(V lo, V hi, ushort lane, ushort delta) {
+    const bool upper = (lane & delta) != 0;
+    const V other = simd_shuffle_xor(upper ? lo : hi, delta);
+    return (upper ? hi : lo) + other;
+}
+
+// Emit contiguous Q, K, V, decay and beta planes in token order.
+// The final SIMD group per token owns its 32 scalar recurrence gates.
+kernel void clover_recurrent_prepare(const device float4 * raw, const device float * alpha, const device float * beta,
+                                     const device float * dt, const device float * decay, device float * dst,
+                                     uint2 g [[threadgroup_position_in_grid]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = g.x, t = g.y;
+    if (h == 64) {
+        uint i = t * 32 + lane;
+        volatile float biased = alpha[i] + dt[lane];
+        float x = biased;
+        volatile float soft = select(log(1 + exp(x)), x, x > 20);
+        dst[8192 * 16 + i] = soft * decay[lane];
+        dst[8192 * 16 + 512 + i] = 1 / (1 + exp(-beta[i]));
+        return;
+    }
+    const float4 x = raw[(t * 64 + h) * 32 + lane];
+    volatile float4 activated = x / (1 + exp(-x));
+    device float4 * packed = (device float4 *)dst;
+    if (h >= 32) {
+        packed[16 * 32 * 32 + (32 * t + h - 32) * 32 + lane] = activated;
+        return;
+    }
+    const float4 a = activated;
+    const float inv = 1.f / sqrt(simd_sum(dot(a, a)) / 128.f + 1e-6f / 128.f);
+    volatile float4 rms = a * inv;
+    packed[((h / 16) * 256 + t * 16 + h % 16) * 32 + lane] = rms * 0.0883883461356163f;
+}
+
+kernel void clover_recurrent_gate(const device float4 * x, const device float4 * weight, const device float4 * z,
+                                  device float4 * dst, constant float & eps, uint2 g [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    const uint i = (g.y * 32 + g.x) * 32 + lane;
+    const float4 a = x[i], gate = z[i];
+    const float inv = 1.f / sqrt(simd_sum(dot(a, a)) / 128.f + eps);
+    volatile float4 normalized = (a * inv) * weight[lane];
+    volatile float4 activated = gate / (1 + exp(-gate));
+    dst[i] = normalized * activated;
+}
+
+// Q and K have only 16 distinct heads. Write the history queries in the
+// matrix order expected by the existing F32 history product.
+kernel void clover_draft_prepare(const device float4 * raw, device float4 * packed,
+                                 uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = g.x, t = g.y;
+    const float4 x = raw[(t * 64 + h) * 32 + lane];
+    const float inv = 1.f / sqrt(simd_sum(dot(x, x)) / 128.f + 1e-6f / 128.f);
+    constexpr float scale = 0.0883883461356163f;
+    volatile float4 rms = x * inv;
+    volatile float4 normalized = rms * scale;
+    const uint offset = (h * 16 + t) * 32 + lane;
+    packed[offset] = normalized;
+    if (h < 16) {
+        const float4 q = normalized * scale;
+        packed[offset + 32 * 16 * 32] = q;
+        packed[offset + 48 * 16 * 32] = q;
+    }
+}
+
+// One SIMD group computes 16 local attention probabilities and the one
+// history probability. Read V in its original order and write token-major.
+template <bool compact>
+kernel void clover_draft_mix_impl(const device float * scores, const device float4 * raw, const device float4 * history,
+                                  const device float * scale, const device float * bias, const device float * c,
+                                  device float4 * dst, constant float & log_ratio,
+                                  uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = g.x, t = g.y;
+    float s = -INFINITY;
+    if (lane < 16) {
+        s = scores[((h % 16) * 16 + t) * 16 + lane] * scale[h];
+    } else if (lane == 16) {
+        volatile float delta = c[h] * log_ratio;
+        s = bias[h] + delta;
+    }
+    const float mx = simd_max(s);
+    const float num = lane < 17 ? exp(s - mx) : 0.f;
+    const float prob = num * (1.f / simd_sum(num));
+    float4 mixed = 0;
+    for (uint i = 0; i < 16; ++i) {
+        const uint idx = compact ? i * 32 + h : i * 64 + 32 + h;
+        mixed = fma(raw[idx * 32 + lane], simd_broadcast(prob, i), mixed);
+    }
+    volatile float4 past = history[(h * 16 + t) * 32 + lane] * simd_broadcast(prob, 16);
+    dst[(t * 32 + h) * 32 + lane] = mixed + past;
+}
+
+typedef decltype(clover_draft_mix_impl<false>) clover_draft_mix_t;
+template [[host_name("clover_draft_mix")]] kernel clover_draft_mix_t clover_draft_mix_impl<false>;
+template [[host_name("clover_mix_values")]] kernel clover_draft_mix_t clover_draft_mix_impl<true>;
+
 kernel void kernel_mul_mat_id_pack_f32(const device float * input,
                                        device float *       packed,
                                        constant uint *      dims,
@@ -11210,11 +11306,141 @@ template [[host_name("kernel_mm_q4_grouped")]] kernel mul_mm_weight_tiles_t mul_
 template [[host_name("kernel_mm_q4_linear")]] kernel mul_mm_weight_tiles_t  mul_mm_weight_tiles<false, 128, 1, false>;
 #endif
 
-kernel void kernel_preview_conv(const device float *  x,
-                                const device float *  history,
-                                const device float4 * left,
-                                const device float *  right,
-                                device float *        out,
+// One lane owns four channels. Each four-tap dot preserves the
+// convolution's component order, including the initial history.
+template <bool preview, bool inplace = false>
+inline void clover_conv_rows(const device float4 * x, const device packed_float3 * hist, const device float4 * left,
+                             const device packed_float3 * right, device float4 * packed, device packed_float3 * slots,
+                             uint2 group, ushort lane) {
+    constexpr int rows = 1;
+    const uint h = group.x, col = h * 32 + lane;
+    const int first = group.y * rows;
+    float4 values[rows + (preview ? 6 : 3)];
+    float4 w[4];
+    float3 rev[4];
+    float3 saved[4];
+    FOR_UNROLL(int j = 0; j < 4; ++j) {
+        const uint c = 4 * col + j;
+        w[j] = left[c];
+        if constexpr (preview) {
+            rev[j] = right[c];
+        }
+        if (first < 3) {
+            const float3 past = hist[c];
+            FOR_UNROLL(int p = 0; p < 3; ++p) {
+                if (first + p < 3) {
+                    values[p][j] = past[first + p];
+                }
+            }
+            if constexpr (inplace) {
+                saved[j] = past;
+            } else if (!preview && first == 0) {
+                slots[16 * 8192 + c] = packed_float3(past);
+            }
+        }
+    }
+    if constexpr (inplace) {
+        // All time steps for a channel share this group. Finish every history
+        // read before any step can overwrite the selected rollback slot.
+        threadgroup_barrier(mem_flags::mem_device);
+        if (first == 0) {
+            FOR_UNROLL(int j = 0; j < 4; ++j) { slots[16 * 8192 + 4 * col + j] = packed_float3(saved[j]); }
+        }
+    }
+    FOR_UNROLL(int p = 0; p < rows + (preview ? 6 : 3); ++p) {
+        const int pos = first + p - 3;
+        if (pos >= 0 && pos < 16) {
+            values[p] = x[pos * 2048 + col];
+        }
+    }
+    FOR_UNROLL(int r = 0; r < rows; ++r) {
+        const uint t = first + r;
+        float4 v;
+        FOR_UNROLL(int j = 0; j < 4; ++j) {
+            const float4 window(values[r][j], values[r + 1][j], values[r + 2][j], values[r + 3][j]);
+            volatile float sum = dot(window, w[j]);
+            if constexpr (preview) {
+                FOR_UNROLL(uint p = 1; p <= 3; ++p) {
+                    if (t + p < 16) {
+                        volatile float term = rev[j][p - 1] * values[r + 3 + p][j];
+                        sum = sum + term;
+                    }
+                }
+            } else {
+                slots[(15 - t) * 8192 + col * 4 + j] = packed_float3(window.yzw);
+            }
+            v[j] = sum;
+        }
+        volatile float4 activated = v / (1 + exp(-v));
+        if (h >= 32) {
+            packed[(preview ? 32768 : 16384) + (t * 32 + h - 32) * 32 + lane] = activated;
+        } else {
+            const float4 a = activated;
+            const float inv = 1.f / sqrt(simd_sum(dot(a, a)) / 128.f + 1e-6f / 128.f);
+            volatile float4 rms = a * inv;
+            constexpr float scale = 0.0883883461356163f;
+            volatile float4 normalized = rms * scale;
+            if constexpr (preview) {
+                const uint offset = (h * 16 + t) * 32 + lane;
+                packed[offset] = normalized;
+                if (h < 16) {
+                    const float4 q = normalized * scale;
+                    packed[offset + 16384] = q;
+                    packed[offset + 24576] = q;
+                }
+            } else {
+                packed[((h / 16) * 256 + t * 16 + h % 16) * 32 + lane] = normalized;
+            }
+        }
+    }
+}
+
+kernel void clover_conv_draft(const device float4 * x, const device packed_float3 * hist, const device float4 * left,
+                              const device packed_float3 * right, device float4 * out,
+                              uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                              ushort sg [[simdgroup_index_in_threadgroup]]) {
+    g.x = 2 * g.x + sg;
+    clover_conv_rows<true>(x, hist, left, right, out, nullptr, g, lane);
+}
+
+kernel void clover_conv_verify(const device packed_float3 * hist, const device float4 * x, const device float4 * left,
+                               const device float * alpha, const device float * beta, const device float * dt,
+                               const device float * decay, device float * joined, device packed_float3 * slots,
+                               uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    device float * out = joined + 51 * 8192;
+    if (g.x == 64) {
+        const uint i = g.y * 32 + lane;
+        volatile float biased = alpha[i] + dt[lane];
+        const float a = biased;
+        volatile float soft = select(log(1 + exp(a)), a, a > 20);
+        out[8192 * 16 + i] = soft * decay[lane];
+        out[8192 * 16 + 512 + i] = 1 / (1 + exp(-beta[i]));
+        return;
+    }
+    clover_conv_rows<false>(x, hist, left, nullptr, (device float4 *)out, slots, g, lane);
+}
+
+kernel void clover_conv_inplace(constant uint & slot, const device float4 * x, const device float4 * left,
+                                const device float * alpha, const device float * beta, const device float * dt,
+                                const device float * decay, device float * joined, device packed_float3 * slots,
+                                uint head [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                                ushort time [[simdgroup_index_in_threadgroup]]) {
+    const uint2 g(head, time);
+    device float * out = joined + 51 * 8192;
+    if (g.x == 64) {
+        const uint i = g.y * 32 + lane;
+        volatile float biased = alpha[i] + dt[lane];
+        const float a = biased;
+        volatile float soft = select(log(1 + exp(a)), a, a > 20);
+        out[8192 * 16 + i] = soft * decay[lane];
+        out[8192 * 16 + 512 + i] = 1 / (1 + exp(-beta[i]));
+        return;
+    }
+    clover_conv_rows<false, true>(x, slots + slot * 8192, left, nullptr, (device float4 *)out, slots, g, lane);
+}
+
+kernel void kernel_preview_conv(const device float * x, const device float * history, const device float4 * left,
+                                const device float * right, device float * out,
                                 constant uint &       channels,
                                 uint2                 i [[thread_position_in_grid]]) {
     if (i.x >= channels) {
@@ -11252,7 +11478,17 @@ kernel void kernel_ssm_conv_histories(const device packed_float3 * hist,
     }
 }
 
-kernel void kernel_gated_delta_net_cache_128(constant ggml_metal_kargs_gated_delta_net & args,
+// Lanes 0 and 1 own the sums of two independent state rows.
+inline float clover_sum_pair(thread const float * values, ushort lane) {
+    float sum = clover_fold_pair(values[0], values[1], lane, 1);
+    FOR_UNROLL(ushort delta = 2; delta < 32; delta *= 2) {
+        sum += simd_shuffle_xor(sum, delta);
+    }
+    return sum;
+}
+
+template <bool compact, bool tail = false, int Rows = 4, int Groups = 4, bool borrow = false>
+kernel void clover_gdn_cache(constant ggml_metal_kargs_gated_delta_net & args,
                                              const device char *                         qb,
                                              const device char *                         kb,
                                              const device char *                         vb,
@@ -11264,8 +11500,7 @@ kernel void kernel_gated_delta_net_cache_128(constant ggml_metal_kargs_gated_del
                                              uint2  group [[threadgroup_position_in_grid]],
                                              ushort lane [[thread_index_in_simdgroup]],
                                              ushort sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr int Rows = 4;
-    const uint    h = group.y, row = (group.x * 4 + sg) * Rows, H = args.ne21;
+    const uint    h = group.y, row = (group.x * Groups + sg) * Rows, H = args.ne21;
     float4        state[Rows];
     for (int r = 0; r < Rows; r++) {
         state[r] = initial[(h * 128 + row + r) * 32 + lane];
@@ -11275,14 +11510,80 @@ kernel void kernel_gated_delta_net_cache_128(constant ggml_metal_kargs_gated_del
     const device float4 * first = (const device float4 *) (scores + 16 * H * 128);
     for (int r = 0; r < Rows; ++r) {
         const uint i                 = ((h * 128 + row + r) * 32 + lane);
-        cache[16 * H * 128 * 32 + i] = first[i];
+        if constexpr (!borrow) {
+            cache[16 * H * 128 * 32 + i] = compact ? state[r] : first[i];
+        }
     }
-    for (uint t = 0; t < 16; t++) {
+    // Row 17 contains 16 sets of keys, per-row deltas and scalar decays.
+    device float * records = (device float *)(cache + 17 * H * 128 * 32);
+    // A partial verifier replays at most the recorded prefix. A retry
+    // restores slot 16, which always contains the complete initial state.
+    const uint live = compact ? uint(args.ne22) : 16u;
+    if (compact && live + lane < 16) {
+        const uint skipped = ((live + lane) * H + h) * 128 + row;
+        for (int r = 0; r < Rows; ++r) {
+            scores[skipped + r] = 0.f;
+        }
+    }
+    for (uint t = 0; t < live; t++) {
         const device float4 * q   = (const device float4 *) (qb + t * args.nb02 + (h % args.ne01) * args.nb01);
         const device float4 * k   = (const device float4 *) (kb + t * args.nb12 + (h % args.ne11) * args.nb11);
         const device float *  v   = (const device float *) (vb + t * args.nb22 + h * args.nb21);
         float4                key = k[lane], query = q[lane];
         float                 decay = exp(g[t * H + h]), b = beta[t * H + h];
+        const uint record = t * H + h;
+        if constexpr (compact) {
+            if (row == 0) {
+                ((device float4 *)records)[record * 64 + lane] = key;
+                if (lane == 0) {
+                    records[16 * H * 256 + record] = decay;
+                }
+            }
+        }
+        if constexpr (Rows == 8) {
+            // Schedule independent updates together, reducing within the same
+            // 32 lanes and accumulating each dot product in the original order.
+            float sk[Rows], y[Rows], delta[Rows];
+            for (int r = 0; r < Rows; ++r) {
+                state[r] *= decay;
+                sk[r] = 0;
+                for (int j = 0; j < 4; ++j) {
+                    sk[r] += state[r][j] * key[j];
+                }
+            }
+            if constexpr (Groups == 2) {
+                // Each pair shares its first lane exchange. Broadcast the two
+                // deltas before updating the rows in their original order.
+                FOR_UNROLL(int r = 0; r < Rows; r += 2) {
+                    const float sum = clover_sum_pair(sk + r, lane);
+                    const float dv = (v[row + r + lane % 2] - sum) * b;
+                    delta[r]     = simd_shuffle(dv, 0);
+                    delta[r + 1] = simd_shuffle(dv, 1);
+                }
+            }
+            for (int r = 0; r < Rows; ++r) {
+                if constexpr (Groups == 1) {
+                    delta[r] = (v[row + r] - simd_sum(sk[r])) * b;
+                }
+                state[r] += key * delta[r];
+                y[r] = 0;
+                for (int j = 0; j < 4; ++j) {
+                    y[r] += state[r][j] * query[j];
+                }
+            }
+            for (int r = 0; r < Rows; r += Groups) {
+                const float sum = Groups == 2 ? clover_sum_pair(y + r, lane) : simd_sum(y[r]);
+                if (lane < Groups) {
+                    scores[record * 128 + row + r + lane] = sum * (1.f / sqrt(128.f));
+                }
+            }
+            if (lane == 0) {
+                FOR_UNROLL(int r = 0; r < Rows; ++r) {
+                    records[record * 256 + 128 + row + r] = delta[r];
+                }
+            }
+            continue;
+        }
         for (int r = 0; r < Rows; r++) {
             state[r] *= decay;
             float sk = 0;
@@ -11299,8 +11600,69 @@ kernel void kernel_gated_delta_net_cache_128(constant ggml_metal_kargs_gated_del
             if (lane == 0) {
                 scores[t * H * 128 + h * 128 + row + r] = y * (1.f / sqrt(128.f));
             }
-            cache[((15 - t) * H * 128 + h * 128 + row + r) * 32 + lane] = state[r];
+            if constexpr (compact) {
+                if (lane == 0) {
+                    records[record * 256 + 128 + row + r] = delta;
+                }
+            } else {
+                cache[((15 - t) * H * 128 + h * 128 + row + r) * 32 + lane] = state[r];
+            }
         }
+    }
+    if constexpr (compact) {
+        for (int r = 0; r < Rows; ++r) {
+            // The prefix verifier always rolls back the invalid suffix before reuse.
+            const uint slot = tail ? 16 - live : 0;
+            cache[((slot * H + h) * 128 + row + r) * 32 + lane] = state[r];
+        }
+    }
+}
+
+typedef decltype(clover_gdn_cache<false>) clover_gdn_cache_t;
+template [[host_name("kernel_gated_delta_net_cache_128")]] kernel clover_gdn_cache_t clover_gdn_cache<false>;
+template [[host_name("clover_record_prefix")]] kernel clover_gdn_cache_t clover_gdn_cache<true>;
+
+template [[host_name("clover_record_tail")]] kernel clover_gdn_cache_t clover_gdn_cache<true, true>;
+template [[host_name("clover_record_eight")]] kernel clover_gdn_cache_t clover_gdn_cache<true, true, 8, 1>;
+template [[host_name("clover_record_borrow")]] kernel clover_gdn_cache_t clover_gdn_cache<true, true, 8, 1, true>;
+template [[host_name(
+        "clover_fold_borrow")]] kernel clover_gdn_cache_t clover_gdn_cache<true, true, 8, 2, true>;
+template [[host_name(
+        "clover_fold_backup")]] kernel clover_gdn_cache_t clover_gdn_cache<true, true, 8, 2>;
+
+// Each lane reuses one key and decay for eight independent state rows.
+// Preserve the rounded decay product and the verifier's rank-one FMA.
+kernel void clover_replay_eight(device float4 * cache, constant uint2 & slots, uint i [[thread_position_in_grid]]) {
+    const uint slot = slots.x, origin = slots.y;
+    constexpr uint H = 32, stride = H * 128 * 32, rows = 8;
+    const device float * records = (const device float *)(cache + 17 * stride);
+    const uint h = i / (128 * 32 / rows), row = ((i / 32) * rows) % 128, lane = i % 32;
+    const uint idx = i / 32 * rows * 32 + lane;
+    float4 states[rows];
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < rows; ++j) {
+        states[j] = cache[origin * stride + idx + 32 * j];
+        // Each thread owns these entries throughout the update. Keep a
+        // backup for subsequent trims only when about to overwrite them.
+        if (slot == origin) {
+            cache[16 * stride + idx + 32 * j] = states[j];
+        }
+    }
+#pragma clang loop unroll_count(4)
+    for (uint t = 0; t < 16 - slot; ++t) {
+        const uint record = t * H + h;
+        const float4 key = ((const device float4 *)records)[record * 64 + lane];
+        const float decay = records[16 * H * 256 + record];
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < rows; ++j) {
+            const float delta = records[record * 256 + 128 + row + j];
+            const float4 old = states[j] * decay;
+            states[j] = fma(key, float4(delta), old);
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < rows; ++j) {
+        cache[slot * stride + idx + 32 * j] = states[j];
     }
 }
 

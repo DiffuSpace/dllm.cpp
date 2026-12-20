@@ -18,6 +18,7 @@ void ggml_metal_free(ggml_metal_t ctx);
 const char * ggml_metal_get_name(ggml_metal_t ctx);
 
 void ggml_metal_synchronize(ggml_metal_t ctx);
+void ggml_metal_replay_states(ggml_metal_t ctx, struct ggml_tensor * const * banks, size_t n, int slot, int origin);
 
 struct ggml_logits_candidates;
 struct ggml_logits_penalty;

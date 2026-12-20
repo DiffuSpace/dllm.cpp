@@ -442,6 +442,7 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_PREFIX_16 = 3,    // Attention op_params[5] valid causal rows, suffix discarded
     };
 
     // model file types
