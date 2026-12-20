@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ggml-metal.h"
 
 #include "ggml-impl.h"
@@ -1054,6 +1055,21 @@ bool ggml_metal_is_expert_coreset(const ggml_tensor * op) {
     return params.fun == coreset_cpu;
 }
 
+[[noreturn]] static void routes_metal_only(ggml_tensor *, int, int, void *);
+
+static bool clover_combine_softmax(ggml_backend_dev_t device, const ggml_tensor * probs, int stage) {
+    if (!ggml_metal_clover_active() || probs->op != GGML_OP_SOFT_MAX || probs->src[1] || probs->src[2]) {
+        return false;
+    }
+    const ggml_tensor * x = probs->src[0];
+    float params[2];
+    memcpy(params, probs->op_params, sizeof(params));
+    return params[0] == 1.0f && params[1] == 0.0f && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+           x->view_offs % 16 == 0 && ggml_are_same_shape(x, probs) &&
+           ggml_metal_device_supports_kernel((ggml_metal_device_t)device->context,
+                                             stage == 1 ? "clover_seed_routes" : "clover_final_routes", 256);
+}
+
 static ggml_tensor * clover_coreset(ggml_backend_dev_t device,
                                     ggml_context *     ctx,
                                     ggml_tensor *      logits,
@@ -1074,6 +1090,17 @@ static ggml_tensor * clover_coreset(ggml_backend_dev_t device,
     }
     if (!ggml_metal_device_supports_kernel((ggml_metal_device_t) device->context, "clover_coreset_shuffle", 256)) {
         return nullptr;
+    }
+    if (probs->src[0] == logits && clover_combine_softmax(device, probs, 1)) {
+        // The initial top eight are sorted by raw logits. The coreset
+        // consumes their original softmax probabilities at the selected IDs.
+        ggml_tensor * in[] = {logits};
+        auto * seed = ggml_custom_4d(ctx, GGML_TYPE_F32, 264, 16, 1, 1, in, 1, routes_metal_only, 1, nullptr);
+        const int32_t stage = 1;
+        memcpy((char *)seed->op_params + sizeof(ggml_custom_op_params), &stage, sizeof(stage));
+        probs = ggml_view_2d(ctx, seed, 256, 16, 256 * sizeof(float), 0);
+        ids = ggml_view_2d(ctx, seed, 8, 16, 8 * sizeof(int32_t), 256 * 16 * sizeof(float));
+        ids->type = GGML_TYPE_I32;
     }
     ggml_tensor * args[] = { logits, probs, ids };
     auto *        dst    = ggml_custom_4d(ctx, GGML_TYPE_F32, 256, 16, 1, 1, args, 3, coreset_cpu, 1, nullptr);
@@ -1107,6 +1134,55 @@ bool ggml_metal_is_moe_sum(const ggml_tensor * op) {
     return params.fun == moe_sum_cpu;
 }
 
+[[noreturn]] static void routes_metal_only(ggml_tensor *, int, int, void *) { GGML_ABORT("Clover fused routing requires Metal"); }
+
+bool ggml_metal_is_clover_routes(const ggml_tensor * op) {
+    if (op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    ggml_custom_op_params params;
+    memcpy(&params, op->op_params, sizeof(params));
+    return params.fun == routes_metal_only;
+}
+
+static ggml_tensor * clover_routes(ggml_backend_dev_t device, ggml_context * ctx, ggml_tensor * probs, int routes) {
+    if (!ggml_is_matrix(probs) || probs->type != GGML_TYPE_F32 || probs->ne[0] != 256 || probs->ne[1] != 16 ||
+        probs->nb[0] != 4 || probs->nb[1] % 4 != 0 || (routes != 6 && routes != 8) ||
+        !ggml_metal_device_supports_kernel((ggml_metal_device_t)device->context, "clover_routes", 256)) {
+        return nullptr;
+    }
+    const bool combine = clover_combine_softmax(device, probs, 2);
+    auto * dev = (ggml_metal_device_t)device->context;
+    ggml_tensor * inputs[] = {combine ? probs->src[0] : probs};
+    int32_t stage = combine ? 2 : 0;
+    float threshold = 0.0f;
+    if (combine && routes == 8 && ggml_metal_is_expert_coreset(inputs[0])) {
+        const auto * mask = inputs[0];
+        const auto * seed = mask->src[1]->view_src;
+        // Require the same combined seed operation for both planes.
+        if (seed && seed == mask->src[2]->view_src && ggml_metal_is_clover_routes(seed) &&
+            seed->src[0] == mask->src[0] && seed->ne[0] == 264 &&
+            ggml_metal_device_supports_kernel(dev, "clover_block_winners", 512)) {
+            inputs[0] = mask->src[0];
+            threshold = clover_coreset_threshold(mask);
+            stage = 3;
+        }
+    } else if (combine && routes == 6 &&
+               ggml_metal_device_supports_kernel(dev, "clover_verify_winners", 32)) {
+        stage = 4;
+    }
+    auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, routes, 16, 2, 1, inputs, 1, routes_metal_only, 1, nullptr);
+    static_assert(sizeof(ggml_custom_op_params) + sizeof(stage) + sizeof(threshold) <= GGML_MAX_OP_PARAMS);
+    auto * params = (char *)out->op_params + sizeof(ggml_custom_op_params);
+    memcpy(params, &stage, sizeof(stage));
+    if (stage == 3) {
+        memcpy(params + sizeof(stage), &threshold, sizeof(threshold));
+    }
+    return out;
+}
+
+// The scratch layout is private to the Metal kernels. Only create these nodes
+// when the two existing routed branches use the supported Metal sum operation.
 static ggml_tensor * ggml_moe_sum(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * weights) {
     const auto used = experts->ne[1];
     const bool block = experts->ne[0] == 2048 && (used == 6 || used == 8) && experts->ne[2] == 16 && experts->ne[3] == 1;
@@ -1240,7 +1316,42 @@ static bool ggml_backend_metal_select_logits(ggml_backend_t backend, const ggml_
     return ggml_backend_metal_select_penalized_logits(backend, logits, candidates, nullptr, result);
 }
 
+// Only the single-model self-speculation executable prepares a private
+// device. Selection is fixed before the rollback context creates any graphs.
+static thread_local bool clover_private = false;
+
+bool ggml_metal_clover_active() {
+    return clover_private;
+}
+
+bool ggml_metal_set_clover_active(bool active) {
+    const bool previous = clover_private;
+    clover_private = active;
+    return previous;
+}
+
+static bool clover_prepare(ggml_backend_dev_t dev) {
+    if (!dev) {
+        clover_private = false;
+        return true;
+    }
+    const auto * props = ggml_metal_device_get_props((ggml_metal_device_t) dev->context);
+    if (clover_private || !props->has_tensor || props->device_id != GGML_METAL_DEVICE_M5_PRO) {
+        return false;
+    }
+    clover_private = true;
+    return true;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "clover_prepare") == 0) {
+        return (void *) clover_prepare;
+    }
+    if (clover_private) {
+        if (strcmp(name, "clover_routes") == 0) {
+            return (void *)clover_routes;
+        }
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }

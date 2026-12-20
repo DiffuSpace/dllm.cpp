@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -1596,6 +1597,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
     }
+    // Replace the unexpanded selection subgraph only when both outputs can
+    // be computed together. Downstream scaling still applies to the weights.
+    if (arch == LLM_ARCH_CLOVER_MOE && n_tokens == 16 && n_expert == 256 &&
+        (n_expert_used == 6 || n_expert_used == 8) && !moe_slots && !cparams.warmup &&
+        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && !exp_probs_b && hparams.n_expert_groups <= 1 &&
+        down_exps && down_exps->buffer) {
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(down_exps->buffer));
+        if (dev) {
+            using make_t = ggml_tensor * (*)(ggml_backend_dev_t, ggml_context *, ggml_tensor *, int);
+            auto make = reinterpret_cast<make_t>(
+                    ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "clover_routes"));
+            if (auto * packed = make ? make(dev, ctx0, selection_probs, n_expert_used) : nullptr) {
+                weights = ggml_view_3d(ctx0, packed, 1, n_expert_used, 16, sizeof(float), packed->nb[1], 0);
+                selected_experts = ggml_view_2d(ctx0, packed, n_expert_used, 16, packed->nb[1], packed->nb[2]);
+                selected_experts->type = GGML_TYPE_I32;
+                cb(selected_experts, "ffn_moe_topk", il);
+                cb(weights, "ffn_moe_weights_norm", il);
+            }
+        }
+    }
+
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
         cb(weights, "ffn_moe_weights_scaled", il);

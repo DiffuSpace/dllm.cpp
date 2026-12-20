@@ -1,6 +1,48 @@
 #include "models.h"
+#include "llama-ext.h"
 #include "llama-memory-recurrent.h"
 #include "llama-model-loader.h"
+
+using clover_prepare_t = bool (*)(ggml_backend_dev_t);
+
+static ggml_backend_reg_t prepare_clover(const llama_model & model) {
+    if (model.arch != LLM_ARCH_CLOVER_MOE || model.layers.size() != 40 || model.hparams.n_expert_used != 8 ||
+        model.output_s || !model.output || model.output->type != GGML_TYPE_Q6_K || model.output->ne[0] != 2048 ||
+        model.output->ne[1] != 248320 || !model.output->buffer) {
+        return nullptr;
+    }
+    const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model.output->buffer));
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto prepare = reg ? reinterpret_cast<clover_prepare_t>(ggml_backend_reg_get_proc_address(reg, "clover_prepare")) : nullptr;
+    if (!prepare) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < model.layers.size(); ++i) {
+        const auto & layer = model.layers[i];
+        if (model.dev_layer(int(i)) != dev || layer.ffn_gate_up_exps || layer.ffn_gate_exps_s ||
+            layer.ffn_up_exps_s || layer.ffn_down_exps_s) {
+            return nullptr;
+        }
+        for (const auto * w : {layer.ffn_down_exps, layer.ffn_gate_exps, layer.ffn_up_exps}) {
+            const bool down = w == layer.ffn_down_exps;
+            if (!w || !w->buffer || w->type != GGML_TYPE_Q4_0 || w->view_src || !ggml_is_contiguous(w) ||
+                w->ne[0] != (down ? 512 : 2048) || w->ne[1] != (down ? 2048 : 512) || w->ne[2] != 256 ||
+                w->ne[3] != 1 || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) != dev) {
+                return nullptr;
+            }
+        }
+    }
+    return prepare(dev) ? reg : nullptr;
+}
+
+llama_clover_session::llama_clover_session(const llama_model * model) : reg(model ? prepare_clover(*model) : nullptr) {}
+
+llama_clover_session::~llama_clover_session() {
+    if (reg) {
+        auto prepare = reinterpret_cast<clover_prepare_t>(ggml_backend_reg_get_proc_address(reg, "clover_prepare"));
+        prepare(nullptr);
+    }
+}
 
 static ggml_tensor * projection_slice(ggml_context * ctx, ggml_tensor * projection, int64_t rows, int64_t & offset) {
     auto * view = ggml_view_2d(ctx, projection, rows, projection->ne[1], projection->nb[1], offset * projection->nb[0]);

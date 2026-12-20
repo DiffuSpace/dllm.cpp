@@ -861,7 +861,10 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         Block_release(ctx->encode_async);
     }
 
+    // Dispatch workers do not inherit the calling thread's model selection.
+    const bool clover = ggml_metal_clover_active();
     ctx->encode_async = Block_copy(^(size_t iter) {
+        const bool previous = ggml_metal_set_clover_active(clover);
         const int cb_idx = iter;
         const int n_cb_l = ctx->n_cb;
 
@@ -902,6 +905,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         }
 
         ggml_metal_op_free(ctx_op);
+        ggml_metal_set_clover_active(previous);
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];

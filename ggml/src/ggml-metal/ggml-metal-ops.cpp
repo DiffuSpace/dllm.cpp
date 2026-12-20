@@ -311,6 +311,68 @@ static int ggml_metal_op_expert_coreset(ggml_metal_op_t ctx, const ggml_tensor *
     return 1;
 }
 
+// Keep the residual as a separate output. The only intermediate without
+// an external reader is RMS_NORM, which the existing MUL fusion also elides.
+static bool clover_add_norm(ggml_metal_op_t ctx, int idx) {
+    if (!ggml_metal_clover_active() || !ctx->use_fusion || idx + 2 >= ctx->n_nodes()) {
+        return false;
+    }
+    const auto * sum = ctx->node(idx);
+    if (sum->ne[0] != 2048 || sum->ne[1] != 16 || !ggml_is_matrix(sum)) {
+        return false;
+    }
+    const ggml_op pair[] = {GGML_OP_RMS_NORM, GGML_OP_MUL};
+    if (!ctx->can_fuse(idx + 1, pair, 2)) {
+        return false;
+    }
+    const auto * norm = ctx->node(idx + 1);
+    const auto * mul = ctx->node(idx + 2);
+    if (norm->src[0] != sum || mul->src[0] != norm || ggml_nelements(mul->src[1]) != 2048 ||
+        mul->src[1]->ne[0] != 2048) {
+        return false;
+    }
+    const ggml_tensor * tensors[] = {sum->src[0], sum->src[1], sum, mul, mul->src[1]};
+    ggml_metal_buffer_id ids[5];
+    for (int i = 0; i < 5; ++i) {
+        const auto * x = tensors[i];
+        if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || (i != 4 && !ggml_are_same_shape(x, sum))) {
+            return false;
+        }
+        ids[i] = ggml_metal_get_buffer_id(x);
+        if (ids[i].offs % 16) {
+            return false;
+        }
+    }
+    // A vector may reuse its own input but may not overwrite another
+    // thread's inputs, the other result or the shared normalization weights.
+    for (int i : {2, 3}) {
+        for (int j = 0; j < 5; ++j) {
+            if (i == j || ids[i].metal != ids[j].metal || (j < 2 && ids[i].offs == ids[j].offs)) {
+                continue;
+            }
+            if (ids[i].offs < ids[j].offs + ggml_nbytes(tensors[j]) &&
+                ids[j].offs < ids[i].offs + ggml_nbytes(tensors[i])) {
+                return false;
+            }
+        }
+    }
+    const char * name = "clover_add_norm";
+    if (!ggml_metal_device_supports_kernel(ctx->dev, name, 512)) {
+        return false;
+    }
+    if (!ggml_metal_op_concurrency_check(ctx, norm) || !ggml_metal_op_concurrency_check(ctx, mul)) {
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+    ggml_metal_encoder_set_pipeline(ctx->enc, ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr));
+    for (int i = 0; i < 5; ++i) {
+        ggml_metal_encoder_set_buffer(ctx->enc, ids[i], i);
+    }
+    float eps = ggml_get_op_params_f32(norm, 0);
+    ggml_metal_encoder_set_bytes(ctx->enc, &eps, sizeof(eps), 5);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 16, 1, 1, 512, 1, 1);
+    return true;
+}
+
 static int ggml_metal_op_moe_sum(ggml_metal_op_t ctx, int idx) {
     const auto * node = ctx->node(idx);
     int n_fuse = 1;
@@ -482,7 +544,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_MUL:
         case GGML_OP_DIV:
             {
-                n_fuse = ggml_metal_op_bin(ctx, idx);
+                n_fuse = node->op == GGML_OP_ADD && clover_add_norm(ctx, idx) ? 3 : ggml_metal_op_bin(ctx, idx);
             } break;
         case GGML_OP_ADD_ID:
             {
@@ -640,6 +702,30 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 if (ggml_metal_is_router_shared_projections(node)) {
                     n_fuse = ggml_metal_op_router_shared_projections(ctx, node);
+                } else if (ggml_metal_is_clover_routes(node)) {
+                    int32_t stage;
+                    memcpy(&stage, (const char *)node->op_params + sizeof(ggml_custom_op_params), sizeof(stage));
+                    const char * name = stage == 3   ? "clover_block_winners"
+                                        : stage == 4 ? "clover_verify_winners"
+                                        : stage == 1 ? "clover_seed_routes"
+                                        : stage == 2 ? "clover_final_routes"
+                                                     : "clover_routes";
+                    ggml_metal_encoder_set_pipeline(ctx->enc,
+                                                    ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr));
+                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[0]), 0);
+                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), 1);
+                    uint32_t dims[] = {uint32_t(node->src[0]->nb[1] / sizeof(float)), uint32_t(node->ne[0])};
+                    ggml_metal_encoder_set_bytes(ctx->enc, dims, sizeof(dims), 2);
+                    if (stage == 3) {
+                        float threshold;
+                        memcpy(&threshold,
+                               (const char *)node->op_params + sizeof(ggml_custom_op_params) + sizeof(stage),
+                               sizeof(threshold));
+                        ggml_metal_encoder_set_bytes(ctx->enc, &threshold, sizeof(threshold), 3);
+                    }
+                    const int threads = stage == 3 ? 512 : stage == 4 ? 32 : 256;
+                    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, stage == 3 ? 1 : 16, 1, 1, threads, 1, 1);
+                    n_fuse = 1;
                 } else if (ggml_metal_is_expert_coreset(node)) {
                     n_fuse = ggml_metal_op_expert_coreset(ctx, node);
                 } else if (ggml_metal_is_moe_sum(node)) {
@@ -2134,7 +2220,54 @@ int ggml_metal_op_set(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// The gate is a strided half of each query head. Only the output of
+// MUL survives this pattern, so the compact gate never needs storage.
+static bool clover_gate_view(ggml_metal_op_t ctx, int idx) {
+    const ggml_op pattern[] = {GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL};
+    if (!ggml_metal_clover_active() || !ctx->use_fusion || !ctx->can_fuse_to_last(idx, pattern, 3)) {
+        return false;
+    }
+    const auto * cont = ctx->node(idx);
+    const auto * gate = cont->src[0];
+    const auto * sigmoid = ctx->node(idx + 1);
+    const auto * mul = ctx->node(idx + 2);
+    const auto * attention = mul->src[0];
+    if (sigmoid->src[0] != cont || ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || mul->src[1] != sigmoid ||
+        gate->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32 ||
+        attention->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || gate->ne[0] != 256 || gate->ne[1] != 16 ||
+        gate->ne[2] != 16 || gate->ne[3] != 1 || gate->nb[0] != sizeof(float) || gate->nb[1] != 512 * sizeof(float) ||
+        gate->nb[2] != 8192 * sizeof(float) || !ggml_are_same_shape(cont, mul) ||
+        !ggml_are_same_shape(attention, mul) || !ggml_is_contiguous(attention) || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    auto src = ggml_metal_get_buffer_id(gate);
+    auto x = ggml_metal_get_buffer_id(attention);
+    auto dst = ggml_metal_get_buffer_id(mul);
+    if ((src.offs | x.offs | dst.offs) % 16 ||
+        (src.metal == dst.metal && src.offs < dst.offs + ggml_nbytes(mul) && dst.offs < src.offs + ggml_nbytes(gate)) ||
+        (x.metal == dst.metal && x.offs != dst.offs && x.offs < dst.offs + ggml_nbytes(mul) &&
+         dst.offs < x.offs + ggml_nbytes(attention))) {
+        return false;
+    }
+    const char * name = "clover_gate_view";
+    if (!ggml_metal_device_supports_kernel(ctx->dev, name, 128)) {
+        return false;
+    }
+    if (!ggml_metal_op_concurrency_check(ctx, sigmoid) || !ggml_metal_op_concurrency_check(ctx, mul)) {
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+    ggml_metal_encoder_set_pipeline(ctx->enc, ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr));
+    ggml_metal_encoder_set_buffer(ctx->enc, src, 0);
+    ggml_metal_encoder_set_buffer(ctx->enc, x, 1);
+    ggml_metal_encoder_set_buffer(ctx->enc, dst, 2);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 128, 1, 1, 128, 1, 1);
+    return true;
+}
+
 int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
+    if (clover_gate_view(ctx, idx)) {
+        return 3;
+    }
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;

@@ -11517,15 +11517,10 @@ kernel void clover_coreset_shuffle(const device float * logits,
     }
 }
 
-kernel void clover_logit_argsort(const device float * input,
-                                 device uint *        out,
-                                 constant uint2 &     dims,
-                                 uint                 t [[threadgroup_position_in_grid]],
-                                 uint                 id [[thread_index_in_threadgroup]]) {
-    const device float * p = input + t * dims.x;
-    threadgroup uint     ranks[256];
+// Both paths use the same bitonic comparisons, including their tie order.
+inline uint clover_sort_rank(const device float * p, threadgroup uint * ranks, uint id, thread float & score) {
     uint                 rank  = id;
-    float                score = p[id];
+    score = p[id];
     for (uint k = 2; k <= 256; k *= 2) {
         for (uint j = k / 2; j; j /= 2) {
             uint  peer;
@@ -11547,9 +11542,399 @@ kernel void clover_logit_argsort(const device float * input,
             }
         }
     }
+    return rank;
+}
+
+inline void clover_write_routes(device float * weights, threadgroup float * chosen, uint routes, uint t, uint id,
+                                ushort lane, uint rank, float score) {
+    if (id < routes) {
+        chosen[id] = score;
+        ((device uint *)(weights + 16 * routes))[t * routes + id] = rank;
+    }
+    if (id < 32) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float total;
+        if (routes == 8) {
+            float4 v = 0;
+            if (lane < 2) {
+                v = float4(chosen[lane * 4], chosen[lane * 4 + 1], chosen[lane * 4 + 2], chosen[lane * 4 + 3]);
+            }
+            total = sum(simd_sum(v));
+        } else {
+            total = simd_sum(lane < 6 ? score : 0.f);
+        }
+        if (id < routes) {
+            weights[t * routes + id] = score / max(total, 6.103515625e-5f);
+        }
+    }
+}
+
+// Materialize the four lane sums before reducing across fields. Allowing
+// Metal to reassociate all eight exponentials changes the probabilities.
+inline void clover_probabilities(const device float4 * x, threadgroup float4 * partial, threadgroup float * p,
+                                 ushort lane) {
+    float4 a = x[lane], b = x[lane + 32];
+    const float4 hi = fmax(a, b);
+    const float m = simd_max(max(max(hi.x, hi.y), max(hi.z, hi.w)));
+    a = exp(a - m);
+    b = exp(b - m);
+    partial[lane] = a + b;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 v = partial[lane];
+    const float inv = 1.f / simd_sum(v.x + v.y + v.z + v.w);
+    FOR_UNROLL(int i = 0; i < 4; ++i) {
+        p[4 * lane + i] = a[i] * inv;
+        p[4 * lane + i + 128] = b[i] * inv;
+    }
+}
+
+template <bool seed>
+kernel void clover_route_softmax(const device float4 * logits, device float * weights, constant uint2 & dims,
+                                 uint t [[threadgroup_position_in_grid]], uint id [[thread_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 partial[32];
+    threadgroup float p[256], chosen[8];
+    threadgroup uint2 ranks[256];
+    const device float4 * x = logits + t * (dims.x / 4);
+    if (id < 32) {
+        clover_probabilities(x, partial, p, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rank = id;
+    // The initial coreset sorts logits. The final router sorts probabilities.
+    float score = seed ? ((const device float *)x)[id] : p[id];
+    for (uint k = 2; k <= 256; k *= 2) {
+        for (uint j = k / 2; j; j /= 2) {
+            uint peer;
+            float other;
+            if (j < 32) {
+                peer = simd_shuffle_xor(rank, j);
+                other = simd_shuffle_xor(score, j);
+            } else {
+                ranks[id] = uint2(rank, as_type<uint>(score));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint2 match = ranks[id ^ j];
+                peer = match.x;
+                other = as_type<float>(match.y);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            bool larger = ((id & k) == 0) == ((id & j) == 0);
+            if (larger ? score < other : score > other) {
+                score = other;
+                rank = peer;
+            }
+        }
+    }
+    if constexpr (seed) {
+        weights[t * 256 + id] = p[id];
+        if (id < 8) {
+            ((device uint *)(weights + 16 * 256))[t * 8 + id] = rank;
+        }
+        return;
+    }
+    clover_write_routes(weights, chosen, dims.y, t, id, lane, rank, score);
+}
+
+typedef decltype(clover_route_softmax<true>) clover_route_softmax_t;
+template [[host_name("clover_seed_routes")]] kernel clover_route_softmax_t clover_route_softmax<true>;
+template [[host_name("clover_final_routes")]] kernel clover_route_softmax_t clover_route_softmax<false>;
+
+// Tie path runs the original 256-input bitonic comparisons, eight keys per lane.
+inline uint clover_bitonic_rank(thread const float * values, uint lane) {
+    uint ix[8];
+    float a[8];
+    FOR_UNROLL(uint i = 0; i < 8; ++i) {
+        ix[i] = 32 * i + lane;
+        a[i] = values[i];
+    }
+    for (uint k = 2; k <= 256; k *= 2) {
+        for (uint j = k / 2; j; j /= 2) {
+            if (j >= 32) {
+                FOR_UNROLL(uint r = 0; r < 8; ++r) {
+                    const uint p = r ^ (j / 32);
+                    if (r < p && (((32 * r + lane) & k) == 0 ? a[r] < a[p] : a[r] > a[p])) {
+                        const float tmp = a[p];
+                        a[p] = a[r];
+                        a[r] = tmp;
+                        const uint u = ix[p];
+                        ix[p] = ix[r];
+                        ix[r] = u;
+                    }
+                }
+            } else {
+                FOR_UNROLL(uint r = 0; r < 8; ++r) {
+                    const uint p = simd_shuffle_xor(ix[r], j);
+                    const float v = simd_shuffle_xor(a[r], j);
+                    const bool larger = (((32 * r + lane) & k) == 0) == ((lane & j) == 0);
+                    if (larger ? a[r] < v : a[r] > v) {
+                        a[r] = v;
+                        ix[r] = p;
+                    }
+                }
+            }
+        }
+    }
+    return ix[0];
+}
+
+// Each step removes all entries equal to the best score. When more
+// than one entry won any step, use clover_bitonic_rank for the entire row.
+template <bool check_uniform> inline uint clover_winner(thread const float * values, uint lane, uint routes) {
+    float a[8];
+    FOR_UNROLL(uint i = 0; i < 8; ++i) a[i] = values[i];
+    if constexpr (check_uniform) {
+        const float first = simd_broadcast_first(a[0]);
+        bool same = true;
+        FOR_UNROLL(uint i = 0; i < 8; ++i) same = same && a[i] == first;
+        if (simd_all(same))
+            return lane;
+    }
+    uint index = 0, count = 0;
+    FOR_UNROLL(uint r = 0; r < 8; ++r) {
+        if (r >= routes)
+            break;
+        const float hi = simd_max(max(max(max(a[0], a[1]), max(a[2], a[3])), max(max(a[4], a[5]), max(a[6], a[7]))));
+        uint hits = 0;
+        FOR_UNROLL(uint i = 0; i < 8; ++i) {
+            const bool won = a[i] == hi;
+            hits |= uint(won) << i;
+            a[i] = won ? -INFINITY : a[i];
+        }
+        count += popcount(hits);
+        const uint winner = simd_sum(hits ? ctz(hits) * 32 + lane : 0u);
+        index = lane == r ? winner : index;
+    }
+    if (simd_sum(count) != routes)
+        return clover_bitonic_rank(values, lane);
+    return index;
+}
+
+kernel void clover_verify_winners(const device float4 * logits, device float * weights, constant uint2 & dims,
+                                  uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 partial[32];
+    threadgroup float p[256], chosen[8];
+    const device float4 * x = logits + t * (dims.x / 4);
+    clover_probabilities(x, partial, p, lane);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float a[8];
+    FOR_UNROLL(uint i = 0; i < 8; ++i) a[i] = p[lane + 32 * i];
+    uint rank = clover_winner<true>(a, lane, dims.y);
+    clover_write_routes(weights, chosen, dims.y, t, lane, lane, rank, p[rank]);
+}
+
+// One SIMD group per row. Share seed probabilities and the block mask across all 16 rows.
+kernel void clover_block_winners(const device float4 * logits, device float * weights, constant uint2 & dims,
+                                 constant float & threshold, ushort t [[simdgroup_index_in_threadgroup]],
+                                 ushort id [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 partial[16][32];
+    threadgroup float p[16][256], chosen[16][8];
+    threadgroup atomic_uint selected[256];
+    threadgroup uint shortlist[64], overflow[8];
+    threadgroup float mass[256], prefix[32];
+    threadgroup float4 parts[2];
+    threadgroup uint2 order[512];
+    const device float4 * x = logits + t * (dims.x / 4);
+    if (id < 256)
+        atomic_store_explicit(&selected[id], 0u, memory_order_relaxed);
+    clover_probabilities(x, partial[t], p[t], lane);
+    float a[8];
+    FOR_UNROLL(uint i = 0; i < 8; ++i) a[i] = ((const device float *)x)[lane + 32 * i];
+    const uint seed = clover_winner<false>(a, lane, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 8)
+        atomic_fetch_or_explicit(&selected[seed], 1u << t, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Preserve the original token order for each expert mass.
+    if (id < 256) {
+        const uint mask = atomic_load_explicit(&selected[id], memory_order_relaxed);
+        float acc = 0;
+        for (uint i = 0; i < 16; ++i)
+            acc += mask & (1u << i) ? p[i][id] : 0.0f;
+        mass[id] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 2) {
+        float4 v = float4(mass[4 * id], mass[4 * id + 1], mass[4 * id + 2], mass[4 * id + 3]);
+        v = simd_sum(v);
+        if (lane == 0)
+            parts[t] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 totals = simd_sum(lane < 2 ? parts[lane] : float4(0));
+    uint expert = id;
+    float score = id < 256 ? mass[id] / max(sum(totals), 1e-9f) : 0;
+    // Only the first 256 threads write. All 512 participate in each barrier.
+    uint offset = 0;
+    // Specialize the 36 exchanges. A literal stride lets the compiler
+    // remove the threadgroup path from each intra-SIMD comparison.
+#define CLOVER_COMPARE(K, J) {                                          \
+        uint peer;                                                      \
+        float other;                                                    \
+        if ((J) < 32) {                                                 \
+            peer = simd_shuffle_xor(expert, (J) & 31);                  \
+            other = simd_shuffle_xor(score, (J) & 31);                  \
+        } else {                                                        \
+            if (id < 256) order[offset + id] = uint2(expert, as_type<uint>(score)); \
+            threadgroup_barrier(mem_flags::mem_threadgroup);            \
+            const uint2 pair = order[offset + ((id & 255) ^ (J))];           \
+            peer = pair.x;                                              \
+            other = as_type<float>(pair.y);                             \
+            offset ^= 256;                                              \
+        }                                                               \
+        const bool larger = ((id & (K)) == 0) == ((id & (J)) == 0);        \
+        const bool swap = larger ? score < other : score > other;           \
+        expert = swap ? peer : expert;                                  \
+        score = swap ? other : score;                                   \
+    }
+#define CLOVER_MERGE_2(K) CLOVER_COMPARE(K, 1)
+#define CLOVER_MERGE_4(K) CLOVER_COMPARE(K, 2) CLOVER_MERGE_2(K)
+#define CLOVER_MERGE_8(K) CLOVER_COMPARE(K, 4) CLOVER_MERGE_4(K)
+#define CLOVER_MERGE_16(K) CLOVER_COMPARE(K, 8) CLOVER_MERGE_8(K)
+#define CLOVER_MERGE_32(K) CLOVER_COMPARE(K, 16) CLOVER_MERGE_16(K)
+#define CLOVER_MERGE_64(K) CLOVER_COMPARE(K, 32) CLOVER_MERGE_32(K)
+#define CLOVER_MERGE_128(K) CLOVER_COMPARE(K, 64) CLOVER_MERGE_64(K)
+    CLOVER_MERGE_2(2)
+    CLOVER_MERGE_4(4)
+    CLOVER_MERGE_8(8)
+    CLOVER_MERGE_16(16)
+    CLOVER_MERGE_32(32)
+    CLOVER_MERGE_64(64)
+    CLOVER_MERGE_128(128)
+    CLOVER_COMPARE(256, 128)
+    CLOVER_MERGE_128(256)
+#undef CLOVER_MERGE_128
+#undef CLOVER_MERGE_64
+#undef CLOVER_MERGE_32
+#undef CLOVER_MERGE_16
+#undef CLOVER_MERGE_8
+#undef CLOVER_MERGE_4
+#undef CLOVER_MERGE_2
+#undef CLOVER_COMPARE
+    const float inclusive = simd_prefix_inclusive_sum(score);
+    if (lane == 31 && id < 256)
+        prefix[t] = inclusive;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!t) {
+        float v = lane < 8 ? prefix[lane] : 0;
+        prefix[lane] = simd_prefix_exclusive_sum(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (id < 256) {
+        const bool keep = (inclusive + prefix[t]) - score < threshold;
+        mass[expert] = float(keep);
+        if (id < 64)
+            shortlist[id] = expert;
+        const bool out = simd_any(keep && id >= 64);
+        if (!lane)
+            overflow[t] = uint(out);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Normalize again after masking, using the same four partial sums as the seed.
+    float4 u = x[lane], v = x[lane + 32];
+    FOR_UNROLL(uint i = 0; i < 4; ++i) {
+        if (!mass[4 * lane + i])
+            u[i] = -INFINITY;
+        if (!mass[4 * lane + i + 128])
+            v[i] = -INFINITY;
+    }
+    const float4 hi = fmax(u, v);
+    const float mx = simd_max(max(max(hi.x, hi.y), max(hi.z, hi.w)));
+    u = exp(u - mx);
+    v = exp(v - mx);
+    partial[t][lane] = u + v;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 f = partial[t][lane];
+    const float inv = 1.f / simd_sum(f.x + f.y + f.z + f.w);
+    FOR_UNROLL(uint i = 0; i < 4; ++i) {
+        p[t][4 * lane + i] = u[i] * inv;
+        p[t][4 * lane + i + 128] = v[i] * inv;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // The first sorted IDs cover all positive probabilities unless a
+    // later expert survived the mask. Fall back on any ambiguity.
+    const uint identifier = shortlist[lane];
+    float head = p[t][identifier];
+    const uint second = shortlist[lane + 32];
+    float tail = p[t][second];
+    // A positive maximum with exactly one winner encodes as 256 + ID.
+    // Two winners always sum to at least 512. Preserve the exact tie
+    // ordering by replaying all 256 comparisons on ambiguous rows.
+    uint rank = 0;
+    bool exact = !simd_any(lane < 8 ? overflow[lane] != 0 : false);
+    FOR_UNROLL(uint r = 0; r < 8; ++r) {
+        const float hi = simd_max(max(head, tail));
+        const uint sum = simd_sum((head == hi ? 256u + identifier : 0u) + (tail == hi ? 256u + second : 0u));
+        tail = tail == hi ? 0 : tail;
+        head = head == hi ? 0 : head;
+        rank = lane == r ? sum & 255u : rank;
+        exact = exact && hi > 0 && (sum >> 8) == 1;
+    }
+    if (!exact) {
+        FOR_UNROLL(uint i = 0; i < 8; ++i) a[i] = p[t][lane + 32 * i];
+        rank = clover_bitonic_rank(a, lane);
+    }
+    clover_write_routes(weights, chosen[t], 8, t, lane, lane, rank, p[t][rank]);
+}
+
+// Consume the original softmax probabilities. Store the selected weights
+// and IDs in separate planes with the same stride. SUM_ROWS uses float4
+// for eight routes and scalar lanes for six.
+kernel void clover_routes(const device float * probs, device float * weights, constant uint2 & dims,
+                          uint t [[threadgroup_position_in_grid]], uint id [[thread_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    const device float * p = probs + t * dims.x;
+    threadgroup float chosen[8];
+    threadgroup uint ranks[256];
+    float score;
+    const uint rank = clover_sort_rank(p, ranks, id, score);
+    clover_write_routes(weights, chosen, dims.y, t, id, lane, rank, score);
+}
+
+kernel void clover_logit_argsort(const device float * input, device uint * out, constant uint2 & dims,
+                                 uint t [[threadgroup_position_in_grid]], uint id [[thread_index_in_threadgroup]]) {
+    const device float * p = input + t * dims.x;
+    threadgroup uint ranks[256];
+    float score;
+    const uint rank = clover_sort_rank(p, ranks, id, score);
     if (id < dims.y) {
         out[t * dims.y + id] = rank;
     }
+}
+
+kernel void clover_gate_view(const device float4 * gate, const device float4 * attention, device float4 * out,
+                             uint i [[thread_position_in_grid]]) {
+    // Each 256-channel gate starts halfway through a 512-channel head.
+    const uint index = (i / 64) * 128 + i % 64;
+    volatile float4 scale = 1 / (1 + exp(-gate[index]));
+    out[i] = attention[i] * scale;
+}
+
+inline float4 clover_norm_vector(float4 x, float4 weight, float eps, threadgroup float * partial, ushort sg,
+                                 ushort lane) {
+    const float local = simd_sum(dot(x, x));
+    if (lane == 0) {
+        partial[sg] = local;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float ss = simd_sum(lane < 16 ? partial[lane] : 0.0f);
+    const float scale = 1.0f / sqrt(ss / 2048.0f + eps);
+    // Round before applying the learned weight, as in the unfused graph.
+    // Without this intermediate Metal can reassociate the two products.
+    volatile float4 unit = x * scale;
+    return unit * weight;
+}
+
+// Same 512 float4 lanes and two simd_sum stages as kernel_rms_norm_mul_f32_4.
+// Save the complete residual for the subsequent expert sum.
+kernel void clover_add_norm(const device float4 * left, const device float4 * right, device float4 * residual,
+                            device float4 * normalized, const device float4 * weight, constant float & eps,
+                            uint row [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[16];
+    const uint i = row * 512 + tid;
+    const float4 x = left[i] + right[i];
+    residual[i] = x;
+    normalized[i] = clover_norm_vector(x, weight[tid], eps, partial, sg, lane);
 }
 
 template <bool residuals>

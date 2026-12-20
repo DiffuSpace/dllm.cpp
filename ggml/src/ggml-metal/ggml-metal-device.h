@@ -331,8 +331,11 @@ bool ggml_metal_is_ssm_conv_bidirectional(const struct ggml_tensor * op);
 
 bool ggml_metal_is_router_shared_projections(const struct ggml_tensor * op);
 
+bool ggml_metal_clover_active(void);
+bool ggml_metal_set_clover_active(bool active);
 float clover_coreset_threshold(const struct ggml_tensor * op);
 
+bool ggml_metal_is_clover_routes(const struct ggml_tensor * op);
 bool ggml_metal_is_expert_coreset(const struct ggml_tensor * op);
 
 bool ggml_metal_is_moe_sum(const struct ggml_tensor * op);

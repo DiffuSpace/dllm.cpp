@@ -1185,6 +1185,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (ggml_metal_is_router_shared_projections(op)) {
                 return dev->props.has_tensor && ggml_metal_device_supports_kernel(dev, "kernel_clover_multi_panel", 32);
             }
+            if (ggml_metal_is_clover_routes(op)) {
+                return has_simdgroup_reduction && ggml_metal_device_supports_kernel(dev, "clover_routes", 256);
+            }
             if (ggml_metal_is_expert_coreset(op)) {
                 return ggml_metal_device_supports_kernel(dev, "clover_coreset_shuffle", 256);
             }

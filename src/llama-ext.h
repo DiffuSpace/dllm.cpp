@@ -9,6 +9,17 @@
 #include <functional>
 #include <map>
 
+// Private to the single-model self-speculation executable. Create the
+// session before its rollback context, and destroy it after the context.
+struct LLAMA_API llama_clover_session {
+    explicit llama_clover_session(const llama_model * model);
+    ~llama_clover_session();
+    llama_clover_session(const llama_clover_session &) = delete;
+    llama_clover_session & operator=(const llama_clover_session &) = delete;
+
+    ggml_backend_reg_t reg = nullptr;
+};
+
 // A consumer that returns true has handled the entire logits tensor. Otherwise
 // decode makes the logits available through the usual host accessors.
 using llama_logits_consumer = std::function<bool(ggml_backend_t, const ggml_tensor *)>;
