@@ -4465,6 +4465,68 @@ kernel void kernel_rope_neox(
     }
 }
 
+// Clover single-block attention has 16 query heads interleaved with gates,
+// two key heads and two value heads. All rows refer to the same 16 positions.
+kernel void clover_prepare_qkv(const device float4 * panel, const device float4 * qscale, const device float4 * kscale,
+                               const device int * positions, const device long * vslots, const device long * kslots,
+                               device float * queries, device float * keys, device half4 * vcache, device half * kcache,
+                               constant float * params, uint2 group [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    const uint t = group.y;
+    if (group.x >= 18) {
+        const uint col = 64 * (group.x - 18) + tid;
+        vcache[128 * vslots[t] + col] = half4(panel[8704 * 4 + t * 128 + col]);
+        return;
+    }
+
+    const bool key = group.x >= 16;
+    const uint h = key ? group.x - 16 : group.x;
+    const uint row = key ? t * 2 + h : t * 16 + h;
+    const float4 x = panel[(key ? 8192 * 4 + row * 64 : row * 128) + tid];
+    const float4 w = key ? kscale[tid] : qscale[tid];
+
+    // Match the float4 RMS reduction. Preserve the rounded, scaled
+    // inputs to the rotation across the threadgroup barrier.
+    threadgroup float partial[2];
+    threadgroup float4 rot[16];
+    const float s = simd_sum(dot(x, x));
+    if (lane == 0) {
+        partial[sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = simd_sum(lane < 2 ? partial[lane] : 0.f);
+    const float scale = 1.f / sqrt(total / 256.f + params[key ? 1 : 0]);
+    volatile float4 unit = x * scale;
+    const float4 z = unit * w;
+    device float * out = (key ? keys : queries) + row * 256;
+    if (tid < 16) {
+        rot[tid] = z;
+    } else {
+        ((device float4 *)out)[tid] = z;
+        if (key) {
+            ((device half4 *)kcache)[128 * kslots[t] + h * 64 + tid] = half4(z);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        const float theta = float(positions[t]) * pow(params[2], (-1.f / 64) * (2 * tid));
+        float corr[2] = {0, 0}, c, s0;
+        rope_yarn(theta, params[3], corr, 2 * tid, 0.f, params[4], &c, &s0);
+        const float a = rot[tid / 4][tid % 4];
+        const float b = rot[tid / 4 + 8][tid % 4];
+        const float u = a * c - b * s0;
+        const float v = fma(a, s0, b * c);
+        out[tid] = u;
+        out[tid + 32] = v;
+        if (key) {
+            const long offset = 512 * kslots[t] + h * 256 + tid;
+            kcache[offset] = half(u);
+            kcache[offset + 32] = half(v);
+        }
+    }
+}
+
 template<typename T>
 kernel void kernel_rope_multi(
         constant ggml_metal_kargs_rope & args,
@@ -12955,6 +13017,299 @@ kernel void kernel_moe_sum(const device float * e,
 typedef decltype(kernel_moe_sum<false>)                              kernel_moe_sum_t;
 template [[host_name("kernel_moe_sum")]] kernel kernel_moe_sum_t     kernel_moe_sum<false>;
 template [[host_name("kernel_moe_sum_add")]] kernel kernel_moe_sum_t kernel_moe_sum<true>;
+
+// Two adjacent query heads have identical K/V addresses and share the mask.
+// Each SIMD group carries both heads through the original 32-position splits.
+template <int NS, int heads, int unroll_v, int blocks = 0>
+kernel void clover_fa_pairs(constant ggml_metal_kargs_flash_attn_ext_vec & a, device const char * q,
+                            device const char * k, device const char * v, device const char * mask, device float4 * tmp,
+                            uint3 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const ushort first = 2 * (sg / NS);
+    const uint head = group.x * heads + first;
+    const uint row = group.y;
+    const uint split = group.z;
+    sg %= NS;
+    k += (head / 8) * a.nb12;
+    v += (head / 8) * a.nb22;
+    q += head * a.nb02 + row * a.nb01;
+    const device float4 * qa = (const device float4 *)q;
+    const device float4 * qb = (const device float4 *)(q + a.nb02);
+    const half4 q0 = half4(qa[lane]), q1 = half4(qa[lane + 32]);
+    const half4 q2 = half4(qb[lane]), q3 = half4(qb[lane + 32]);
+    float4 out[2][2] = {};
+    float2 mass = 0, peak = -FLT_MAX / 2;
+    // The first visible tile initializes the numerator and denominator.
+    // Keep it separate so Metal does not contract the second tile's rescaling.
+    uint block = split * NS + sg;
+    if constexpr (blocks > 0) {
+        if (block * 32 < uint(a.ne11)) {
+            const uint start = block * 32;
+            const half bias = ((device const half *)(mask + row * a.nb31))[start + lane];
+            if (simd_max(bias) > -MAXHALF) {
+                device const half4 * keys = (device const half4 *)(k + start * a.nb11) + lane;
+                device const half4 * values = (device const half4 *)(v + start * a.nb21) + lane;
+                float2 score = 0;
+                for (ushort t = 0; t < 32; t += 2) {
+                    float2 dots[2];
+                    FOR_UNROLL(ushort c = 0; c < 2; ++c) {
+                        device const half4 * pk = keys + (t + c) * 128;
+                        const float4 a0 = float4(pk[0]), a1 = float4(pk[32]);
+                        float d = dot(a0, float4(q0));
+                        d += dot(a1, float4(q1));
+                        float p = dot(a0, float4(q2));
+                        p += dot(a1, float4(q3));
+                        dots[c] = float2(d, p);
+                    }
+                    // Preserve the M5 reduction order. Even lanes keep the first
+                    // position, odd lanes keep the second after the first exchange.
+                    float2 sum = clover_fold_pair(dots[0], dots[1], lane, 1);
+                    FOR_UNROLL(ushort delta = 2; delta < 32; delta *= 2) { sum += simd_shuffle_xor(sum, delta); }
+                    if (lane / 2 == t / 2) {
+                        score = sum;
+                    }
+                }
+                const float2 s = fma(score, float2(a.scale), float2(bias));
+                peak = simd_max(s);
+                const float2 prob = exp(s - peak);
+                mass = simd_sum(prob);
+                for (ushort t = 0; t < 32; t += unroll_v) {
+                    FOR_UNROLL(ushort c = 0; c < unroll_v; ++c) {
+                        device const half4 * pv = values + (t + c) * 128;
+                        const float2 w = simd_shuffle(prob, t + c);
+                        FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+                            out[j][0] += float4(pv[0]) * w[j];
+                            out[j][1] += float4(pv[32]) * w[j];
+                        }
+                    }
+                }
+            }
+        }
+        block += 32 * NS;
+    }
+    if constexpr (blocks == 0) {
+        for (; block * 32 < uint(a.ne11); block += 32 * NS) {
+            const uint start = block * 32;
+            const half bias = ((device const half *)(mask + row * a.nb31))[start + lane];
+            if (simd_max(bias) <= -MAXHALF) {
+                continue;
+            }
+            device const half4 * keys = (device const half4 *)(k + start * a.nb11) + lane;
+            device const half4 * values = (device const half4 *)(v + start * a.nb21) + lane;
+            float2 score = 0;
+            for (ushort t = 0; t < 32; t += 2) {
+                float2 dots[2];
+                FOR_UNROLL(ushort c = 0; c < 2; ++c) {
+                    device const half4 * pk = keys + (t + c) * 128;
+                    const float4 a0 = float4(pk[0]), a1 = float4(pk[32]);
+                    float d = dot(a0, float4(q0));
+                    d += dot(a1, float4(q1));
+                    float p = dot(a0, float4(q2));
+                    p += dot(a1, float4(q3));
+                    dots[c] = float2(d, p);
+                }
+                // Preserve the M5 reduction order. Even lanes keep the first
+                // position, odd lanes keep the second after the first exchange.
+                float2 sum = clover_fold_pair(dots[0], dots[1], lane, 1);
+                FOR_UNROLL(ushort delta = 2; delta < 32; delta *= 2) { sum += simd_shuffle_xor(sum, delta); }
+                if (lane / 2 == t / 2) {
+                    score = sum;
+                }
+            }
+            const float2 s = fma(score, float2(a.scale), float2(bias));
+            const float2 m = simd_max(max(peak, s));
+            const float2 scale = exp(peak - m);
+            const float2 prob = exp(s - m);
+            mass = mass * scale + simd_sum(prob);
+            peak = m;
+            float4 partial[2][2] = {};
+            for (ushort t = 0; t < 32; t += unroll_v) {
+                FOR_UNROLL(ushort c = 0; c < unroll_v; ++c) {
+                    device const half4 * pv = values + (t + c) * 128;
+                    const float2 w = simd_shuffle(prob, t + c);
+                    FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+                        partial[j][0] += float4(pv[0]) * w[j];
+                        partial[j][1] += float4(pv[32]) * w[j];
+                    }
+                }
+            }
+            FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+                FOR_UNROLL(ushort i = 0; i < 2; ++i) {
+                    volatile float4 old = out[j][i] * scale[j];
+                    out[j][i] = float4(old) + partial[j][i];
+                }
+            }
+        }
+    } else if constexpr (blocks == 2) {
+        if (block * 32 < uint(a.ne11)) {
+            const uint start = block * 32;
+            const half bias = ((device const half *)(mask + row * a.nb31))[start + lane];
+            if (simd_max(bias) > -MAXHALF) {
+                device const half4 * keys = (device const half4 *)(k + start * a.nb11) + lane;
+                device const half4 * values = (device const half4 *)(v + start * a.nb21) + lane;
+                float2 score = 0;
+                for (ushort t = 0; t < 32; t += 2) {
+                    float2 dots[2];
+                    FOR_UNROLL(ushort c = 0; c < 2; ++c) {
+                        device const half4 * pk = keys + (t + c) * 128;
+                        const float4 a0 = float4(pk[0]), a1 = float4(pk[32]);
+                        float d = dot(a0, float4(q0));
+                        d += dot(a1, float4(q1));
+                        float p = dot(a0, float4(q2));
+                        p += dot(a1, float4(q3));
+                        dots[c] = float2(d, p);
+                    }
+                    // Preserve the M5 reduction order. Even lanes keep the first
+                    // position, odd lanes keep the second after the first exchange.
+                    float2 sum = clover_fold_pair(dots[0], dots[1], lane, 1);
+                    FOR_UNROLL(ushort delta = 2; delta < 32; delta *= 2) { sum += simd_shuffle_xor(sum, delta); }
+                    if (lane / 2 == t / 2) {
+                        score = sum;
+                    }
+                }
+                const float2 s = fma(score, float2(a.scale), float2(bias));
+                const float2 m = simd_max(max(peak, s));
+                const float2 scale = exp(peak - m);
+                const float2 prob = exp(s - m);
+                mass = mass * scale + simd_sum(prob);
+                peak = m;
+                float4 partial[2][2] = {};
+                for (ushort t = 0; t < 32; t += unroll_v) {
+                    FOR_UNROLL(ushort c = 0; c < unroll_v; ++c) {
+                        device const half4 * pv = values + (t + c) * 128;
+                        const float2 w = simd_shuffle(prob, t + c);
+                        FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+                            partial[j][0] += float4(pv[0]) * w[j];
+                            partial[j][1] += float4(pv[32]) * w[j];
+                        }
+                    }
+                }
+                FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+                    FOR_UNROLL(ushort i = 0; i < 2; ++i) {
+                        volatile float4 old = out[j][i] * scale[j];
+                        out[j][i] = float4(old) + partial[j][i];
+                    }
+                }
+            }
+        }
+    }
+    threadgroup float4 other[heads][65];
+    if constexpr (NS == 2) {
+        if (sg == 1) {
+            FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+                other[first + j][lane] = out[j][0];
+                other[first + j][lane + 32] = out[j][1];
+                if (!lane) {
+                    other[first + j][64] = float4(mass[j], peak[j], 0, 0);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg) {
+            return;
+        }
+        FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+            const float2 peer = other[first + j][64].xy;
+            const float m = max(peak[j], peer.y);
+            const float l = exp(peak[j] - m), r = exp(peer.y - m);
+            mass[j] = mass[j] * l + peer.x * r;
+            peak[j] = m;
+            out[j][0] = out[j][0] * l + other[first + j][lane] * r;
+            out[j][1] = out[j][1] * l + other[first + j][lane + 32] * r;
+        }
+    }
+    device float2 * stats = (device float2 *)(tmp + 256 * 32 * 64);
+    FOR_UNROLL(ushort j = 0; j < 2; ++j) {
+        const uint slot = (row * 16 + head + j) * 32 + split;
+        tmp[slot * 64 + lane] = out[j][0];
+        tmp[slot * 64 + lane + 32] = out[j][1];
+        if (!lane) {
+            stats[slot] = float2(mass[j], peak[j]);
+        }
+    }
+}
+
+typedef decltype(clover_fa_pairs<1, 2, 32, 1>) clover_fa_t;
+template [[host_name("clover_pairs_first")]] kernel clover_fa_t clover_fa_pairs<1, 2, 32, 1>;
+template [[host_name("clover_pairs_next")]] kernel clover_fa_t clover_fa_pairs<1, 8, 32, 2>;
+template [[host_name("clover_pairs_last")]] kernel clover_fa_t clover_fa_pairs<2, 8, 32, 2>;
+template [[host_name("clover_pairs_short")]] kernel clover_fa_t clover_fa_pairs<1, 2, 4>;
+template [[host_name("clover_pairs_one")]] kernel clover_fa_t clover_fa_pairs<1, 8, 32>;
+template [[host_name("clover_pairs_two")]] kernel clover_fa_t clover_fa_pairs<2, 8, 32>;
+
+// Preserve all 32 reduction lanes even if the outer launch elides
+// empty KV stripes. Each SIMD group handles a subset of channels.
+template <bool flat>
+kernel void clover_merge_partitions(device const float4 * tmp, device float4 * dst, constant uint2 & dims,
+                                    uint row [[threadgroup_position_in_grid]],
+                                    ushort lane [[thread_index_in_simdgroup]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint groups = 8;
+    const uint splits = dims.x;
+    if (row >= dims.y * 16) {
+        for (ushort i = 32 * sg + lane; i < 64; i += 32 * groups) {
+            dst[row * 64 + i] = 0.0f;
+        }
+        return;
+    }
+    device const float2 * stats = (device const float2 *)(tmp + 256 * 32 * 64);
+    const float2 state = lane < splits ? stats[row * 32 + lane] : float2(0, -FLT_MAX / 2);
+    float m = simd_max(state.y);
+    float w = exp(state.y - m);
+    float s = simd_sum(state.x * w);
+    const float scale = s == 0.0f ? 0.0f : 1.0f / s;
+    FOR_UNROLL(uint c = 0; c < 64 / groups; ++c) {
+        const uint i = groups * c + sg;
+        const uint offset = flat ? (row * 32 + lane) * 64 + i : (row * 64 + i) * 32 + lane;
+        const float4 v = simd_sum((lane < splits ? tmp[offset] : float4(0)) * w);
+        if (lane == 0) {
+            dst[row * 64 + i] = v * scale;
+        }
+    }
+}
+
+// A SIMD group owns four consecutive float4 channels. Each lane reads the
+// same channel from four adjacent splits and folds them in split order.
+kernel void clover_fa_channels(device const float4 * tmp, device float4 * dst, constant uint2 & dims,
+                                  uint group [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr ushort C = 4, G = 2;
+    constexpr uint blocks = 64 / C;
+    const uint task = group * G + sg;
+    const uint row = task / blocks;
+    const uint channel = task % blocks * C + lane % C;
+    if (row >= dims.y * 16) {
+        if (lane < C)
+            dst[row * 64 + channel] = 0;
+        return;
+    }
+    device const float2 * stats = (device const float2 *)(tmp + 256 * 32 * 64);
+    const uint splits = dims.x;
+    const float2 state = lane < splits ? stats[row * 32 + lane] : float2(0, -FLT_MAX / 2);
+    const float peak = simd_max(state.y);
+    const float w = exp(state.y - peak);
+    const float mass = simd_sum(state.x * w);
+    const float inv = mass == 0 ? 0 : 1.0f / mass;
+    float4 parts[C];
+    FOR_UNROLL(ushort i = 0; i < C; i++) {
+        const ushort split = lane / C * C + i;
+        float factor = simd_shuffle(w, split);
+        parts[i] = (split < splits ? tmp[(row * 32 + split) * 64 + channel] : float4(0)) * factor;
+    }
+    FOR_UNROLL(ushort delta = 1; delta < C; delta *= 2) {
+        FOR_UNROLL(ushort j = 0; j < C; j += 2 * delta) { parts[j] += parts[j + delta]; }
+    }
+    float4 acc = parts[0];
+    FOR_UNROLL(ushort step = C; step < 32; step *= 2) acc += simd_shuffle_xor(acc, step);
+    if (lane < C)
+        dst[row * 64 + channel] = acc * inv;
+}
+
+typedef decltype(clover_merge_partitions<false>) clover_merge_t;
+template [[host_name("clover_fa_merge")]] kernel clover_merge_t clover_merge_partitions<false>;
+template [[host_name("clover_fa_flat")]] kernel clover_merge_t clover_merge_partitions<true>;
+
 // One threadgroup owns the entire eight-row panel. Its source and
 // destination occupy the same addresses in a private model allocation.
 template <uint steps, bool inverse>
