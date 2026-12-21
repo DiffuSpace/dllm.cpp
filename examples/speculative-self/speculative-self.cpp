@@ -132,7 +132,7 @@ static json generate(llama_context *                  ctx,
             done = emit(pending);
             continue;
         }
-        const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties,
+        const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties, request.active,
                                                  request.seeded() ? &draft_limit : nullptr);
         const int n = int(round.tokens.size()) - 1;
         accepted_lengths.push_back(n);

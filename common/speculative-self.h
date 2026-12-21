@@ -26,4 +26,4 @@ bool common_self_decode(llama_context * ctx, const std::vector<llama_token> & to
 // Sequence zero holds [0, pos). The pending token was emitted by the preceding round.
 self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
                                      const common_self_penalty * penalties = nullptr,
-                                     int * draft_limit = nullptr);
+                                     bool predict_length = false, int * draft_limit = nullptr);

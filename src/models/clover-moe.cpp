@@ -49,8 +49,9 @@ llama_clover_session::~llama_clover_session() {
     }
 }
 
-llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg, const llama_token * prompt, int count) : ctx(ctx) {
-    if (!reg || !ctx->get_cparams().flash_attn) {
+llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg, const llama_token * prompt, int count) :
+        active(reg && ctx->get_cparams().flash_attn), ctx(ctx) {
+    if (!active) {
         return;
     }
     const auto pack = reinterpret_cast<decltype(convert)>(ggml_backend_reg_get_proc_address(reg, "clover_repack_experts"));

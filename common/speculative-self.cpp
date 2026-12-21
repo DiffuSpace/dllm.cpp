@@ -230,7 +230,7 @@ static int clover_verify_length(const std::vector<llama_token> & tokens, const f
 }
 
 self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
-                                     const common_self_penalty * penalties, int * draft_limit) {
+                                     const common_self_penalty * penalties, bool predict_length, int * draft_limit) {
     self_spec_round result;
     const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
     const int nv = llama_vocab_n_tokens(vocab);
@@ -255,12 +255,12 @@ self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token 
     std::vector<llama_token> block(width, llama_vocab_mask(vocab));
     block[0] = pending;
     // These bounds only schedule work. Acceptance still uses the full vocabulary.
-    const bool predict = draft_limit && selection && opt.rollback && !penalized && pos > 0 && opt.verify_experts == 6 &&
+    const bool predict = predict_length && selection && opt.rollback && !penalized && pos > 0 && opt.verify_experts == 6 &&
                          llama_n_rs_seq(ctx) == 16 && llama_n_seq_max(ctx) == 1;
     float confidence[16] = {}, ratios[16] = {};
     delayed_head state_head{};
     constexpr int floor = 81920;
-    if (predict && nv == 248320) {
+    if (predict && draft_limit && nv == 248320) {
         // Start with a regular round. Use the full path when earlier
         // proposals indicate that a partial projection would be expensive.
         if (*draft_limit > 0 && *draft_limit <= 131072) {

@@ -27,6 +27,7 @@ struct LLAMA_API llama_clover_request {
     llama_clover_request(const llama_clover_request &) = delete;
     llama_clover_request & operator=(const llama_clover_request &) = delete;
     void restore();
+    const bool active;
     bool seeded() const { return backend != nullptr; }
 
 private:

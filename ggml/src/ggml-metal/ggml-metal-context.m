@@ -115,7 +115,6 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     if (res && ggml_metal_clover_active()) {
         res->panel_mask = true;
         res->defer_panels = true;
-        res->panel_count = 24;
     }
 
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
@@ -341,6 +340,7 @@ struct logits_tile {
 void ggml_metal_seed_panels(ggml_metal_t ctx, const int32_t * ids, int count, int policy) {
     memset(ctx->prompt_panels, 0, sizeof(ctx->prompt_panels));
     ctx->panel_policy = policy;
+    ctx->panel_count = policy ? 24 : 0;
     ctx->confirmed_rows = 0;
     if (policy & 1) {
         for (int i = 0; i < count; ++i) {
