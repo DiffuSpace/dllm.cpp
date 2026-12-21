@@ -341,6 +341,9 @@ void ggml_metal_seed_panels(ggml_metal_t ctx, const int32_t * ids, int count, in
     memset(ctx->prompt_panels, 0, sizeof(ctx->prompt_panels));
     ctx->panel_policy = policy;
     ctx->panel_count = policy ? 24 : 0;
+    ctx->panel_turn = 0;
+    ctx->panels_pending = false;
+    ctx->short_panels = false;
     ctx->confirmed_rows = 0;
     if (policy & 1) {
         for (int i = 0; i < count; ++i) {

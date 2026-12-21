@@ -10,8 +10,8 @@
 #include <map>
 #include <vector>
 
-// Private to the single-model self-speculation executable. Create the
-// session before its rollback context, and destroy it after the context.
+// Activation is thread-local. Scope a session around rollback context creation
+// and around each request if inference runs on another thread.
 struct LLAMA_API llama_clover_session {
     explicit llama_clover_session(const llama_model * model);
     ~llama_clover_session();

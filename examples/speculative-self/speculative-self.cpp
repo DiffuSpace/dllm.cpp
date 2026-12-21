@@ -211,11 +211,7 @@ int main(int argc, char ** argv) try {
         llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
         common_self_penalty_set_defaults(architecture, opt.penalties);
     }
-    const bool eligible = opt.rollback && !opt.exact && opt.width == 16 && opt.verify_experts == 6 &&
-                          !params.use_mmap && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
-                          !params.no_kv_offload && params.lora_adapters.empty() &&
-                          !params.moe_slot_bank && !params.repack_experts;
-    llama_clover_session session(eligible ? model : nullptr);
+    llama_clover_session session(common_self_can_use_clover(params, opt) ? model : nullptr);
     const auto clover = session.reg;
     if (clover) {
         std::cerr << "Clover: using the Metal fast path on M5 Pro\n";

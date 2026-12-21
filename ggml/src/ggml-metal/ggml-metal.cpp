@@ -1655,8 +1655,7 @@ static void clover_replay_batch(ggml_backend_t backend, ggml_tensor * const * ba
     }
 }
 
-// Only the single-model self-speculation executable prepares a private
-// device. Selection is fixed before the rollback context creates any graphs.
+// Scoped to the thread creating the rollback context or running self-speculation.
 static thread_local bool clover_private = false;
 
 bool ggml_metal_clover_active() {
