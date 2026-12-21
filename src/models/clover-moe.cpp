@@ -12,7 +12,7 @@ using clover_prepare_t = bool (*)(ggml_backend_dev_t);
 
 static ggml_backend_reg_t prepare_clover(const llama_model & model) {
     if (model.arch != LLM_ARCH_CLOVER_MOE || model.layers.size() != 40 || model.hparams.n_expert_used != 8 ||
-        model.output_s || !model.output || model.output->type != GGML_TYPE_Q6_K || model.output->ne[0] != 2048 ||
+        model.output_s || !model.output || model.output->ne[0] != 2048 ||
         model.output->ne[1] != 248320 || !model.output->buffer) {
         return nullptr;
     }
@@ -65,6 +65,9 @@ llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg
             convert = pack;
             ctx->set_clover_repacked(true);
         }
+    }
+    if (ctx->get_model().output->type != GGML_TYPE_Q6_K) {
+        return;
     }
     // The vocabulary shortlist belongs to this request alone.
     const auto sched = ctx->get_sched();
