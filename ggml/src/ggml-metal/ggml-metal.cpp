@@ -1434,8 +1434,7 @@ static bool clover_build_experts(ggml_context * ctx, ggml_tensor * sum, int * li
         return out.input->type == GGML_TYPE_F32 && out.input->ne[1] == 1 && ggml_is_contiguous(out.input) &&
                out.ids->type == GGML_TYPE_I32 && out.ids->nb[0] == 4 && out.ids->nb[1] % 4 == 0;
     };
-    if (!inspect(sum, routes, b) || !ggml_metal_repacked(b.gate) || !ggml_metal_repacked(b.up) ||
-        !ggml_metal_repacked(b.down)) {
+    if (!inspect(sum, routes, b) || ggml_metal_repacked(b.gate) != ggml_metal_repacked(b.up)) {
         return false;
     }
     auto node = [&](ggml_type type, int rows, int cols, std::initializer_list<ggml_tensor *> sources) {
@@ -1691,8 +1690,8 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
         return (void *) clover_prepare;
     }
     if (clover_private) {
-        if (strcmp(name, "clover_repack_experts") == 0) {
-            return (void *)ggml_metal_repack_experts;
+        if (strcmp(name, "clover_prepare_experts") == 0) {
+            return (void *)ggml_metal_prepare_experts;
         }
         if (strcmp(name, "ggml_gated_delta_net_replay_batch") == 0) {
             return (void *) clover_replay_batch;

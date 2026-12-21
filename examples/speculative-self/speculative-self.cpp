@@ -103,7 +103,7 @@ static json generate(llama_context *                  ctx,
     // At the start of each round, the cache holds positions [0, pos). The token at pos (pending)
     // has already been emitted and will be the first input to the next decode.
     int  pending = best(llama_get_logits_ith(ctx, -1), nv);
-    // Use the private layout only when a complete last block fits.
+    // Use the speculative head only when a complete last block fits.
     const bool fits = pos + int64_t(limit) + width <= llama_n_ctx_seq(ctx);
     llama_clover_request request(ctx, fits ? reg : nullptr, prompt.data(), int(prompt.size()));
     auto emit    = [&](int t) {
@@ -152,7 +152,6 @@ static json generate(llama_context *                  ctx,
             }
         }
     }
-    request.restore();
     json result = {
         { "verify_experts", verify_experts },
         { "width", width },
@@ -236,6 +235,10 @@ int main(int argc, char ** argv) try {
         opt.verify_experts = model_experts;
     }
 
+    bool packed;
+    if (!session.prepare_experts(ctx, packed)) {
+        throw std::runtime_error("Clover expert packing failed");
+    }
     const auto *  vocab = llama_model_get_vocab(model);
     std::ofstream results;
     if (const char * path = std::getenv("SPEC_SELF_RESULTS")) {

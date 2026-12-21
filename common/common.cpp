@@ -1306,6 +1306,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         ? common_self_init_context(model, cparams, params)
         : llama_init_from_model(model, cparams);
     if (lctx == NULL) {
+        if (params.speculative.has_self()) {
+            // An in-place packing failure can leave the weights unusable.
+            pimpl.reset(new impl{});
+        }
         LOG_ERR("%s: failed to create context with model '%s'\n", __func__, params.model.path.c_str());
         return;
     }

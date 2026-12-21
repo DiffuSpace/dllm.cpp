@@ -708,7 +708,6 @@ struct llm_graph_params {
             cparams.causal_attn == other.cparams.causal_attn &&
             cparams.clover_head_prefix == other.cparams.clover_head_prefix &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
-            cparams.clover_repacked == other.cparams.clover_repacked &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&

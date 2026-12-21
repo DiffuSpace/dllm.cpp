@@ -18,6 +18,8 @@ struct LLAMA_API llama_clover_session {
     llama_clover_session(const llama_clover_session &) = delete;
     llama_clover_session & operator=(const llama_clover_session &) = delete;
 
+    // A failed in-place conversion invalidates the model. Skipping packing is safe.
+    bool prepare_experts(llama_context * ctx, bool & packed) const;
     ggml_backend_reg_t reg = nullptr;
 };
 
@@ -26,14 +28,10 @@ struct LLAMA_API llama_clover_request {
     ~llama_clover_request();
     llama_clover_request(const llama_clover_request &) = delete;
     llama_clover_request & operator=(const llama_clover_request &) = delete;
-    void restore();
     const bool active;
     bool seeded() const { return backend != nullptr; }
 
 private:
-    llama_context * ctx;
-    std::vector<const ggml_tensor *> weights;
-    bool (*convert)(const ggml_tensor * const *, int, bool) = nullptr;
     ggml_backend_t backend = nullptr;
     bool (*seed)(ggml_backend_t, const int32_t *, int, int) = nullptr;
 };

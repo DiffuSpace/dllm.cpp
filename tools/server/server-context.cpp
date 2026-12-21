@@ -3287,7 +3287,7 @@ private:
                     } else if (params_base.speculative.has_self() && slot.task->params.n_predict != 1 &&
                                slot.prompt.tokens.pos_next() + self.width <= slot.n_ctx &&
                                common_self_can_use_clover(params_base, self)) {
-                        // Pack only after prefill and only when a full block fits.
+                        // Seed the request shortlist only when a full block fits.
                         slot.clover = std::make_unique<server_clover>(ctx_tgt, slot.prompt.tokens.get_tokens());
                     }
                 } else if (slot.state != SLOT_STATE_GENERATING) {

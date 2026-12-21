@@ -446,17 +446,22 @@ static int ggml_metal_op_experts(ggml_metal_op_t ctx, const ggml_tensor * node, 
         constexpr int groups = 8;
         auto primary = ggml_metal_get_buffer_id(w);
         auto other = ggml_metal_get_buffer_id(node->src[3] ? node->src[3] : w);
-        GGML_ASSERT(ggml_metal_repacked(w) && (down || ggml_metal_repacked(node->src[3])));
-        const auto scales = verifier ? ggml_metal_scale_table(w) : ggml_metal_buffer_id{};
-        if (scales.metal) {
+        const char * name;
+        const bool packed = ggml_metal_repacked(w);
+        if (!verifier) {
+            name = packed ? (down ? "clover_draft_panel_down" : "clover_draft_panel_gate")
+                          : (down ? "clover_draft_gguf_down"  : "clover_draft_gguf_gate");
+        } else if (!packed) {
+            name = down ? "clover_verify_gguf_down" : "clover_verify_gguf_gate";
+        } else if (const auto scales = ggml_metal_scale_table(w); scales.metal) {
             const auto second = down ? scales : ggml_metal_scale_table(node->src[3]);
             GGML_ASSERT(second.metal);
             ggml_metal_encoder_set_buffer(enc, scales, 6);
             ggml_metal_encoder_set_buffer(enc, second, 7);
+            name = down ? "clover_verify_indexed_down" : "clover_verify_indexed_gate";
+        } else {
+            name = down ? "clover_verify_panel_down" : "clover_verify_panel_gate";
         }
-        const char * name = !verifier      ? (down ? "clover_direct_down" : "clover_fold_gate_input")
-                            : scales.metal ? (down ? "clover_side_down" : "clover_side_gate")
-                                           : (down ? "clover_cached_down" : "clover_xor_verify");
         pipeline(name, 32 * groups);
         ggml_metal_encoder_set_buffer(enc, other, 4);
         ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
@@ -3331,7 +3336,6 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
 
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
-    GGML_ASSERT(!ggml_metal_repacked(op->src[0]));
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -3373,7 +3377,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     if (props_dev->has_simdgroup_reduction && use_mul_mat_id_pairs(op)) {
         const char * name = "kernel_mul_mat_id_pairs";
         pairs = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-        name = ne00 == 512 ? "kernel_mul_mat_id_q4_0_pair_512" : "kernel_mul_mat_id_q4_0_pair_2048";
+        if (ggml_metal_repacked(op->src[0])) {
+            name = ne00 == 512 ? "clover_prefill_pair_512" : "clover_prefill_pair_2048";
+        } else {
+            name = ne00 == 512 ? "kernel_mul_mat_id_q4_0_pair_512" : "kernel_mul_mat_id_q4_0_pair_2048";
+        }
         product = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
     if (ggml_metal_pipeline_simd_width(pairs) == 32 && ggml_metal_pipeline_simd_width(product) == 32 &&

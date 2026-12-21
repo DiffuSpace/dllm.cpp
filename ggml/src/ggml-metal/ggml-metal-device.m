@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-impl.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -1439,8 +1440,8 @@ struct ggml_metal_buffer {
     size_t all_size;
 
     NSMutableDictionary * weight_tiles;
-    NSMutableSet * clover_repacked;
-    NSMutableDictionary * clover_indices;
+    // Packed expert address -> scale table, or NSNull for inline scales.
+    NSMutableDictionary * clover_panels;
 
     // if false, the Metal buffer data is allocated in private GPU memory and is not shared with the host
     bool is_shared;
@@ -1727,8 +1728,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 }
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
-    [buf->clover_indices release];
-    [buf->clover_repacked release];
+    [buf->clover_panels release];
     [buf->weight_tiles release];
 
     ggml_metal_device_rsets_rm(buf->dev, buf->rset);
@@ -2247,38 +2247,39 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
     }
 }
 
-// Enabled only in the single-context, immutable-weight self-speculation runner.
+// The layout belongs to the buffer, independently of the current inference thread.
 // No operation may use a layout different from the one recorded on its buffer.
 bool ggml_metal_repacked(const struct ggml_tensor * t) {
     if (!t || !t->buffer || !ggml_backend_buffer_is_metal(t->buffer))
         return false;
     ggml_metal_buffer_t buf = t->buffer->context;
-    return buf->clover_repacked && [buf->clover_repacked containsObject:[NSValue valueWithPointer:t->data]];
+    return buf->clover_panels && buf->clover_panels[[NSValue valueWithPointer:t->data]] != nil;
 }
 
 struct ggml_metal_buffer_id ggml_metal_scale_table(const struct ggml_tensor * t) {
     ggml_metal_buffer_t buf = t->buffer->context;
-    id<MTLBuffer> value = buf->clover_indices[[NSValue valueWithPointer:t->data]];
-    return (struct ggml_metal_buffer_id){value, 0};
+    id value = buf->clover_panels[[NSValue valueWithPointer:t->data]];
+    return (struct ggml_metal_buffer_id){value == [NSNull null] ? nil : value, 0};
 }
 
 // The caller supplies (down, gate, up) for each layer. Only modify
 // unique, device-owned tensors, and validate the whole set before packing.
-static ggml_metal_device_t clover_expert_device(const struct ggml_tensor * const * weights, int n, bool inverse) {
+static ggml_metal_device_t clover_expert_device(const struct ggml_tensor * const * weights, int n) {
     if (n != 120)
         return NULL;
     ggml_metal_device_t dev = NULL;
     NSMutableSet * seen = [NSMutableSet set];
     for (int i = 0; i < n; ++i) {
         const struct ggml_tensor * t = weights[i];
+        const bool down = i % 3 == 0;
         if (!t || !t->buffer || t->view_src || !ggml_backend_buffer_is_metal(t->buffer) ||
             ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
             t->type != GGML_TYPE_Q4_0 || !ggml_is_contiguous(t) || t->ne[2] != 256 || t->ne[3] != 1 ||
-            t->ne[0] != (i % 3 == 0 ? 512 : 2048) || t->ne[1] != (i % 3 == 0 ? 2048 : 512))
+            t->ne[0] != (down ? 512 : 2048) || t->ne[1] != (down ? 2048 : 512))
             return NULL;
         ggml_metal_buffer_t buf = t->buffer->context;
         // In particular, never write to an mmap or user-provided buffer.
-        if (!buf->owned || (dev && buf->dev != dev) || ggml_metal_repacked(t) != inverse)
+        if (!buf->owned || (dev && buf->dev != dev) || ggml_metal_repacked(t))
             return NULL;
         dev = buf->dev;
         [seen addObject:[NSValue valueWithPointer:t->data]];
@@ -2290,8 +2291,8 @@ static ggml_metal_device_t clover_expert_device(const struct ggml_tensor * const
 
 // Keep a scale table only where all experts fit in a ten-bit index.
 static bool clover_index_scales(ggml_metal_device_t dev, const struct ggml_tensor * const * weights, int n,
-                                id<MTLBuffer> bits, size_t stride, id<MTLBuffer> * tables) {
-    const size_t table_bytes = 256 * 21504 * sizeof(uint16_t);
+                                id<MTLBuffer> ranks, size_t stride, id<MTLBuffer> * tables) {
+    const size_t table_bytes = 256 * sizeof(clover_scale_table);
     struct ggml_metal_pipeline_with_params index = ggml_metal_library_compile_pipeline(
             dev->library, "clover_index_scales", "clover_index_scales", NULL);
     if (!index.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(index) < 512)
@@ -2315,7 +2316,7 @@ static bool clover_index_scales(ggml_metal_device_t dev, const struct ggml_tenso
     for (int i = 0; i < n; ++i) {
         const struct ggml_tensor * t = weights[i];
         ggml_metal_encoder_set_buffer(scan, ggml_metal_buffer_get_id(t->buffer->context, t), 0);
-        ggml_metal_encoder_set_buffer(scan, (struct ggml_metal_buffer_id){bits, i * stride}, 1);
+        ggml_metal_encoder_set_buffer(scan, (struct ggml_metal_buffer_id){ranks, i * stride}, 1);
         ggml_metal_encoder_set_buffer(scan, (struct ggml_metal_buffer_id){tables[i], 0}, 2);
         ggml_metal_encoder_set_buffer(scan,
                                       (struct ggml_metal_buffer_id){sizes, i * 256 * sizeof(uint32_t)}, 3);
@@ -2334,7 +2335,7 @@ static bool clover_index_scales(ggml_metal_device_t dev, const struct ggml_tenso
             if (count > peak)
                 peak = count;
         }
-        if (peak > 1024)
+        if (peak > CLOVER_MAX_SCALES)
             tables[i] = nil;
         if (!peak)
             return false;
@@ -2347,34 +2348,29 @@ static bool clover_index_scales(ggml_metal_device_t dev, const struct ggml_tenso
     return true;
 }
 
-bool ggml_metal_repack_experts(const struct ggml_tensor * const * weights, int n, bool inverse) {
+bool ggml_metal_prepare_experts(const struct ggml_tensor * const * weights, int n, bool * packed) {
+    *packed = false;
     @autoreleasepool {
-        ggml_metal_device_t dev = clover_expert_device(weights, n, inverse);
+        ggml_metal_device_t dev = clover_expert_device(weights, n);
         if (!dev) {
-            return false;
+            return true;
         }
-        const char * down = inverse ? "clover_unpack_d" : "clover_pack_d";
-        const char * gate = inverse ? "clover_unpack_g" : "clover_pack_g";
-        struct ggml_metal_pipeline_with_params dp = ggml_metal_library_compile_pipeline(dev->library, down, down, NULL);
-        struct ggml_metal_pipeline_with_params gp = ggml_metal_library_compile_pipeline(dev->library, gate, gate, NULL);
-        if (!dp.pipeline || !gp.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(dp) < 128 ||
-            ggml_metal_pipeline_max_theads_per_threadgroup(gp) < 512)
-            return false;
-        id<MTLBuffer> tables[120] = {nil};
-        struct ggml_metal_pipeline_with_params side_d = {0}, side_g = {0};
-        id<MTLBuffer> bits = nil;
-        const size_t stride = 256 * 3072 * sizeof(uint32_t);
-        if (!inverse) {
-            bits = [[dev->mtl_device newBufferWithLength:n * stride
-                                                 options:MTLResourceStorageModePrivate] autorelease];
-            if (!bits || !clover_index_scales(dev, weights, n, bits, stride, tables)) {
-                return false;
+        // Validate every required kernel before modifying any model weights.
+        const char * down[] = { "clover_pack_panel_down", "clover_pack_indexed_down" };
+        const char * gate[] = { "clover_pack_panel_gate", "clover_pack_indexed_gate" };
+        for (int i = 0; i < 2; ++i) {
+            if (!ggml_metal_device_supports_kernel(dev, down[i], CLOVER_TILE_BLOCKS) ||
+                !ggml_metal_device_supports_kernel(dev, gate[i], 4 * CLOVER_TILE_BLOCKS)) {
+                return true;
             }
-            side_d = ggml_metal_library_compile_pipeline(dev->library, "clover_side_d", "clover_side_d", NULL);
-            side_g = ggml_metal_library_compile_pipeline(dev->library, "clover_side_g", "clover_side_g", NULL);
-            if (!side_d.pipeline || !side_g.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(side_d) < 128 ||
-                ggml_metal_pipeline_max_theads_per_threadgroup(side_g) < 512)
-                return false;
+        }
+
+        id<MTLBuffer> tables[120] = {nil};
+        const size_t stride = 256 * sizeof(clover_scale_ranks);
+        id<MTLBuffer> ranks = [[dev->mtl_device newBufferWithLength:n * stride
+                                                          options:MTLResourceStorageModePrivate] autorelease];
+        if (!ranks || !clover_index_scales(dev, weights, n, ranks, stride, tables)) {
+            return true;
         }
         id<MTLCommandBuffer> cmd = [dev->mtl_queue commandBuffer];
         ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd, true);
@@ -2382,42 +2378,36 @@ bool ggml_metal_repack_experts(const struct ggml_tensor * const * weights, int n
             const struct ggml_tensor * t = weights[i];
             ggml_metal_buffer_t buf = t->buffer->context;
             const int steps = t->ne[0] / 512;
-            if (tables[i]) {
-                ggml_metal_encoder_set_pipeline(enc, steps == 1 ? side_d : side_g);
-                ggml_metal_encoder_set_buffer(enc, ggml_metal_buffer_get_id(buf, t), 0);
-                ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id){bits, i * stride}, 1);
-                ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id){tables[i], 0}, 2);
-                ggml_metal_encoder_dispatch_threadgroups(enc, ggml_nbytes(t) / (2304 * steps), 1, 1, 128 * steps, 1, 1);
-                continue;
-            }
-            ggml_metal_encoder_set_pipeline(enc, steps == 1 ? dp : gp);
+            const bool indexed = tables[i] != nil;
+            const char * name = steps == 1 ? down[indexed] : gate[indexed];
+            ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline(dev->library, name));
             ggml_metal_encoder_set_buffer(enc, ggml_metal_buffer_get_id(buf, t), 0);
-            ggml_metal_encoder_dispatch_threadgroups(enc, ggml_nbytes(t) / (2304 * steps), 1, 1, 128 * steps, 1, 1);
+            if (indexed) {
+                ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id){ranks, i * stride}, 1);
+                ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id){tables[i], 0}, 2);
+            }
+            const int panels = (t->ne[1] / 8) * t->ne[2];
+            ggml_metal_encoder_dispatch_threadgroups(enc, panels, 1, 1, CLOVER_TILE_BLOCKS * steps, 1, 1);
         }
         ggml_metal_encoder_end_encoding(enc);
         ggml_metal_encoder_free(enc);
         [cmd commit];
         [cmd waitUntilCompleted];
-        GGML_ASSERT(cmd.status == MTLCommandBufferStatusCompleted);
+        // After submission the original layout may already be partially overwritten.
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            GGML_LOG_ERROR("%s: in-place expert packing failed: %s\n", __func__,
+                           cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal command did not complete");
+            return false;
+        }
         for (int i = 0; i < n; ++i) {
             const struct ggml_tensor * t = weights[i];
             ggml_metal_buffer_t buf = t->buffer->context;
-            if (!buf->clover_repacked)
-                buf->clover_repacked = [NSMutableSet new];
-            NSValue * key = [NSValue valueWithPointer:t->data];
-            if (inverse) {
-                [buf->clover_indices removeObjectForKey:key];
-                [buf->clover_repacked removeObject:key];
-            } else {
-                if (tables[i]) {
-                    if (!buf->clover_indices) {
-                        buf->clover_indices = [NSMutableDictionary new];
-                    }
-                    buf->clover_indices[key] = tables[i];
-                }
-                [buf->clover_repacked addObject:key];
+            if (!buf->clover_panels) {
+                buf->clover_panels = [NSMutableDictionary new];
             }
+            buf->clover_panels[[NSValue valueWithPointer:t->data]] = (id)tables[i] ?: [NSNull null];
         }
+        *packed = true;
         return true;
     }
 }

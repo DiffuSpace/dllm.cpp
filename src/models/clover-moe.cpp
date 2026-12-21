@@ -49,25 +49,29 @@ llama_clover_session::~llama_clover_session() {
     }
 }
 
+// The model owns these writable Metal buffers. Both prefill and decode
+// can read the same packed panels until the model is freed.
+bool llama_clover_session::prepare_experts(llama_context * ctx, bool & packed) const {
+    packed = false;
+    if (!reg || !ctx || !ctx->get_cparams().flash_attn) {
+        return true;
+    }
+    using pack_t = bool (*)(const ggml_tensor * const *, int, bool *);
+    auto pack = reinterpret_cast<pack_t>(ggml_backend_reg_get_proc_address(reg, "clover_prepare_experts"));
+    if (!pack) {
+        return true;
+    }
+    std::vector<const ggml_tensor *> weights;
+    for (const auto & layer : ctx->get_model().layers) {
+        weights.insert(weights.end(), {layer.ffn_down_exps, layer.ffn_gate_exps, layer.ffn_up_exps});
+    }
+    llama_synchronize(ctx);
+    return pack(weights.data(), int(weights.size()), &packed);
+}
+
 llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg, const llama_token * prompt, int count) :
-        active(reg && ctx->get_cparams().flash_attn), ctx(ctx) {
-    if (!active) {
-        return;
-    }
-    const auto pack = reinterpret_cast<decltype(convert)>(ggml_backend_reg_get_proc_address(reg, "clover_repack_experts"));
-    if (pack) {
-        for (const auto & layer : llama_get_model(ctx)->layers) {
-            weights.push_back(layer.ffn_down_exps);
-            weights.push_back(layer.ffn_gate_exps);
-            weights.push_back(layer.ffn_up_exps);
-        }
-        llama_synchronize(ctx);
-        if (pack(weights.data(), int(weights.size()), false)) {
-            convert = pack;
-            ctx->set_clover_repacked(true);
-        }
-    }
-    if (ctx->get_model().output->type != GGML_TYPE_Q6_K) {
+        active(reg && ctx->get_cparams().flash_attn) {
+    if (!active || ctx->get_model().output->type != GGML_TYPE_Q6_K) {
         return;
     }
     // The vocabulary shortlist belongs to this request alone.
@@ -85,17 +89,7 @@ llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg
     }
 }
 
-void llama_clover_request::restore() {
-    if (convert) {
-        llama_synchronize(ctx);
-        GGML_ASSERT(convert(weights.data(), int(weights.size()), true));
-        ctx->set_clover_repacked(false);
-        convert = nullptr;
-    }
-}
-
 llama_clover_request::~llama_clover_request() {
-    restore();
     if (backend) {
         seed(backend, nullptr, 0, 0);
     }
@@ -1152,11 +1146,14 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             model.layers[il].ffn_down_exps_s);
     const bool verifier = cparams.causal_attn && routes == 6;
     const bool masked = !cparams.causal_attn && routes == 8;
-    if (cparams.clover_repacked && (verifier || masked) && single_block) {
+    if (single_block && (verifier || masked)) {
         using make_t = bool (*)(ggml_context *, ggml_tensor *, int *);
         auto * reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
         auto make = reinterpret_cast<make_t>(ggml_backend_reg_get_proc_address(reg, "clover_build_experts"));
-        GGML_ASSERT(make && make(ctx0, moe_out, verifier ? res->clover_verify_args : nullptr));
+        if (make) {
+            // Metal checks the weight layout and leaves the ordinary graph intact on fallback.
+            make(ctx0, moe_out, verifier ? res->clover_verify_args : nullptr);
+        }
     }
     cb(moe_out, "ffn_moe_out", il);
 

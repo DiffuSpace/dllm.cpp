@@ -15,17 +15,24 @@ using Clock = std::chrono::steady_clock;
 
 bool common_self_can_use_clover(const common_params & params, const common_params_spec_self & opt) {
     return params.n_parallel == 1 && opt.rollback && !opt.exact && opt.width == 16 && opt.verify_experts == 6 &&
-           !params.use_mmap && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
+           params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
            !params.no_kv_offload && params.lora_adapters.empty() && !params.moe_slot_bank && !params.repack_experts;
 }
 
 llama_context * common_self_init_context(llama_model * model, llama_context_params cparams, const common_params & params) {
     // Reserve the replay row on the loader thread. Inference may run on a different thread.
     llama_clover_session session(common_self_can_use_clover(params, params.speculative.self) ? model : nullptr);
-    if (session.reg) {
-        LOG_INF("Clover: M5 Pro Metal support available for self-speculation\n");
+    llama_context_ptr ctx(llama_init_from_model(model, cparams));
+    bool packed;
+    if (!ctx || !session.prepare_experts(ctx.get(), packed)) {
+        return nullptr;
     }
-    return llama_init_from_model(model, cparams);
+    if (packed) {
+        LOG_INF("Clover: packed expert weights for prefill and decode\n");
+    } else if (session.reg) {
+        LOG_INF("Clover: using original expert weights for prefill and decode\n");
+    }
+    return ctx.release();
 }
 
 static double seconds(Clock::time_point t) {
