@@ -11751,6 +11751,47 @@ kernel void kernel_set_rows_f32x4_wide(constant ggml_metal_kargs_set_rows & args
 }
 
 #ifdef GGML_METAL_HAS_TENSOR
+kernel void kernel_prefill_mm_q4_0_f32(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+
+    // Four SIMD groups each produce 32 rows from the same 64 weight columns.
+    const int K = args.ne00;
+    const int col = tgpig.y * 64;
+    const int row = tgpig.x * 128 + 32 * sgitg;
+    auto a = tensor((device float *) srcB, dextents<int, 2>(K, args.ne1), array<int, 2>{1, int(args.nb11/4)});
+    auto out = tensor((device float *) dst, dextents<int, 2>(args.ne0, args.ne1));
+    auto b = tensor((threadgroup half *) shmem, dextents<int, 2>(64, 128));
+    using namespace mpp::tensor_ops;
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    device const block_q4_0 * w = (device const block_q4_0 *) srcA + (col + tiitg/2)*(K/32) + tiitg%2;
+
+    // Alternate two weight tiles. The next write cannot overwrite a tile
+    // still being read by another SIMD group, so one barrier per step suffices.
+    for (int k = 0; k < K; k += 64) {
+        const int offset = k & 64;
+        threadgroup half4x4 * tile = (threadgroup half4x4 *) shmem + offset*4;
+        half4x4 lo, hi;
+        dequantize_q4_0(w + k/32, 0, lo);
+        dequantize_q4_0(w + k/32, 1, hi);
+        tile[tiitg*2] = lo;
+        tile[tiitg*2 + 1] = hi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto x = a.slice<64, 32>(k, row);
+        auto y = b.slice<64, 64>(0, offset);
+        mm.run(x, y, acc);
+    }
+    acc.store(out.slice(col, row));
+}
+
 template [[host_name("kernel_width16_mm_f32_f32")]]     kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   float4x4,      1,     dequantize_f32,     float,  float4x4,  float, float2x4, true, 32, 16, 1>;
 template [[host_name("kernel_width16_mm_f16_f32")]]     kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   half4x4,       1,     dequantize_f16,     half,   half4x4,   float, float2x4, true, 32, 16, 1>;
 template [[host_name("kernel_width16_mm_q4_0_f32")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_0,    2,     dequantize_q4_0,    float,  float4x4,  float, float2x4, true, 32, 16, 1>;

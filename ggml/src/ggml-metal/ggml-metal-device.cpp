@@ -702,7 +702,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
-    const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor;
+    const auto * props = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+    const bool has_tensor = props->has_tensor;
 
     const bool width16_shape = op->ne[1] == 16 && op->src[0]->ne[0] % 64 == 0;
     const bool width16_weights = tsrc0 == GGML_TYPE_Q4_0 || tsrc0 == GGML_TYPE_Q6_K ||
@@ -718,11 +719,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
+    // The pipelined Q4_0 kernel only handles complete 128 x 64 output tiles.
+    const bool prefill = has_tensor && props->device_id == GGML_METAL_DEVICE_M5_PRO &&
+                         tsrc0 == GGML_TYPE_Q4_0 && tsrc1 == GGML_TYPE_F32 && ggml_is_matrix(op) &&
+                         op->ne[1] >= 128 && op->ne[1] % 128 == 0 && op->ne[0] % 64 == 0 &&
+                         op->src[0]->ne[0] % 64 == 0 && ggml_is_contiguous(op->src[0]);
     const bool wide_q6 = narrow && tsrc0 == GGML_TYPE_Q6_K && op->ne[0] >= 65536;
     const int rows = narrow ? (wide_q6 ? 32 : 16) : NRA;
     const int tile_k = narrow ? (wide_q6 ? 64 : 32) : N_MM_NK_TOTAL;
     const int simds = narrow ? 1 : N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
-    const char * format = wide_q6 ? "kernel_width16_large_mm_%s_%s" :
+    const char * format = prefill ? "kernel_prefill_mm_%s_%s" :
+                          wide_q6 ? "kernel_width16_large_mm_%s_%s" :
                           narrow ? "kernel_width16_mm_%s_%s" : "kernel_mul_mm_%s_%s";
     snprintf(base, 256, format, ggml_type_name(tsrc0), ggml_type_name(tsrc1));
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -749,7 +756,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.nr1 = narrow ? 16 : NRB;
 
         const size_t smem_a = rows * tile_k * sizeof(ggml_fp16_t);
-        res.smem = smem_a;
+        res.smem = prefill ? 2 * 64 * 64 * sizeof(ggml_fp16_t) : smem_a;
     } else {
         res.nr0 = 64;
         res.nr1 = 32;
