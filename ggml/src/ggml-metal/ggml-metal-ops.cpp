@@ -181,8 +181,8 @@ struct ggml_metal_op {
                 dst.offs < src.offs + ggml_nbytes(result->src[j])) {
                 // The in-place variant reads one slot and owns all 16 time steps for each channel.
                 const size_t row = 3 * 8192 * sizeof(float);
-                if (j == 0 && result->src[3] && ggml_nbytes(result->src[0]) == row && src.offs >= dst.offs &&
-                    (src.offs - dst.offs) % row == 0 &&
+                if (j == 0 && result->src[3] && result->src[1]->ne[1] == 16 && ggml_nbytes(result->src[0]) == row &&
+                    src.offs >= dst.offs && (src.offs - dst.offs) % row == 0 &&
                     ggml_metal_device_supports_kernel(dev, "clover_conv_inplace", 512)) {
                     continue;
                 }
@@ -652,7 +652,9 @@ static int ggml_metal_op_short_conv(ggml_metal_op_t ctx, int idx) {
         const auto dst = ggml_metal_get_buffer_id(histories);
         const bool inplace = direct && prepare && src.metal == dst.metal && src.offs >= dst.offs &&
                              src.offs - dst.offs < ggml_nbytes(histories);
-        const char * name = inplace   ? "clover_conv_inplace"
+        const bool prefill = node->src[1]->ne[1] >= 128;
+        const char * name = prefill   ? (prepare ? "clover_conv_normalize" : "clover_conv_prefill")
+                            : inplace ? "clover_conv_inplace"
                             : prepare ? "clover_conv_verify"
                                       : "kernel_ssm_conv_histories";
         ggml_metal_encoder_set_pipeline(ctx->enc,
@@ -662,6 +664,16 @@ static int ggml_metal_op_short_conv(ggml_metal_op_t ctx, int idx) {
         }
         ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), inputs);
         ggml_metal_encoder_set_buffer(ctx->enc, dst, inputs + 1);
+        if (prefill) {
+            uint32_t tokens = node->src[1]->ne[1];
+            ggml_metal_encoder_set_bytes(ctx->enc, &tokens, sizeof(tokens), inputs + 2);
+            if (prepare) {
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 65, (tokens + 7) / 8, 1, 32, 1, 1);
+            } else {
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 8192 / 128, (tokens + 15) / 16, 1, 128, 1, 1);
+            }
+            return direct ? 2 : 1;
+        }
         if (inplace) {
             uint32_t slot = (src.offs - dst.offs) / (3 * 8192 * sizeof(float));
             ggml_metal_encoder_set_bytes(ctx->enc, &slot, sizeof(slot), 0);
@@ -1069,7 +1081,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     memcpy(&eps, (const char *)node->op_params + sizeof(ggml_custom_op_params), sizeof(eps));
                     ggml_metal_encoder_set_bytes(ctx->enc, &eps, sizeof(eps), 4);
                 }
-                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, prepare ? 65 : 32, 16, 1, 32, 1, 1);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, prepare ? 65 : 32, prepare ? 16 : node->ne[2], 1, 32, 1, 1);
                 n_fuse = 1;
             } else if (ggml_metal_is_clover_routes(node)) {
                 int32_t stage;
@@ -2426,7 +2438,7 @@ static int encode_gated_delta_net(ggml_metal_op_t ctx, int idx, const ggml_tenso
     }
     const int nsg = pipeline.nsg;
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, ne20/(nsg*pipeline.nr0), ne21, ne23, 32, nsg, 1);
 
     return 1;
 }

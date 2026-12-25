@@ -2566,12 +2566,25 @@ kernel void kernel_rwkv_wkv7_f32(
     }
 }
 
+// Each lane holds row r ^ (lane % 4) in register r. The first two shuffle
+// stages therefore meet matching rows without selecting between registers.
+// The remaining stages keep the original adjacent-lane reduction order.
+inline float clover_sum_four(thread const float * values) {
+    const float ab = values[0] + simd_shuffle_xor(values[1], 1);
+    const float cd = values[2] + simd_shuffle_xor(values[3], 1);
+    float sum = ab + simd_shuffle_xor(cd, 2);
+    FOR_UNROLL(ushort delta = 4; delta < 32; delta *= 2) {
+        sum += simd_shuffle_xor(sum, delta);
+    }
+    return sum;
+}
+
 constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 0)]];
 constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
 constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
 
 #if 1
-template<short NSG>
+template<short NSG, bool fold = false>
 kernel void kernel_gated_delta_net_impl(
         constant ggml_metal_kargs_gated_delta_net & args,
         device const char * q,
@@ -2593,7 +2606,9 @@ kernel void kernel_gated_delta_net_impl(
 
     const uint i23 = tgpig.z; // B (n_seqs)
     const uint i21 = tgpig.y; // H (head)
-    const uint i20 = tgpig.x*NSG + ty; // row within S_v
+    // Adjacent state rows share the query, key and scalar gates during prefill.
+    constexpr uint rows = fold ? 4 : 1;
+    const uint i20 = (tgpig.x*NSG + ty)*rows;
 
     const uint i01 = i21 % args.ne01;
     const uint i11 = i21 % args.ne11;
@@ -2631,6 +2646,55 @@ kernel void kernel_gated_delta_net_impl(
     const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
     // per-(seq,head) offset within a slot
     const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
+
+    if constexpr (fold) {
+        const uint offset = tx%rows;
+        float4 state[rows];
+        FOR_UNROLL (uint r = 0; r < rows; ++r) {
+            state[r] = ((device const float4 *) s_ptr)[tx + (r ^ offset)*32];
+        }
+
+        #pragma unroll 2
+        for (int t = 0; t < args.ne22; ++t) {
+            const float4 key = ((device const float4 *) k_ptr)[tx];
+            const float4 query = ((device const float4 *) q_ptr)[tx];
+            const float gate = exp(g_ptr[0]);
+            const float beta = b_ptr[0];
+            // Keep the folded dot products fused explicitly. Reordering
+            // registers can otherwise change contraction and the saved state.
+            float sk[rows], y[rows];
+            FOR_UNROLL (uint r = 0; r < rows; ++r) {
+                state[r] *= gate;
+                sk[r] = 0;
+                FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+                    sk[r] = fma(state[r][j], key[j], sk[r]);
+                }
+            }
+            const float lane_delta = (v_ptr[i20 + offset] - clover_sum_four(sk))*beta;
+            FOR_UNROLL (uint r = 0; r < rows; ++r) {
+                const float delta = simd_shuffle_xor(lane_delta, r);
+                state[r] += key*delta;
+                y[r] = 0;
+                FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+                    y[r] = fma(state[r][j], query[j], y[r]);
+                }
+                if (t >= shift) {
+                    device float * snap = (device float *) dst + attn_size + (t - shift)*state_size_per_snap + state_out_base;
+                    ((device float4 *) snap)[tx + (r ^ offset)*32] = state[r];
+                }
+            }
+            const float result = clover_sum_four(y);
+            if (tx < rows) {
+                dst_attn[t*args.ne21*S_v + tx] = result*scale;
+            }
+            k_ptr += args.ns12;
+            q_ptr += args.ns02;
+            v_ptr += args.ns22;
+            b_ptr += args.ne21;
+            g_ptr += args.ne21;
+        }
+        return;
+    }
 
     for (short t = 0; t < args.ne22; t++) {
         float s_k = 0.0f;
@@ -2710,6 +2774,7 @@ typedef decltype(kernel_gated_delta_net_impl<4>) kernel_gated_delta_net_t;
 template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<1>;
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4>;
+template [[host_name("kernel_gated_delta_net_f32_4_fold")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4, true>;
 
 #else
 // a simplified version of the above
@@ -12402,6 +12467,92 @@ kernel void kernel_preview_conv(const device float * x, const device float * his
         sum                 = sum + term;
     }
     out[t * channels + c] = sum;
+}
+
+// Read the QKV projection in token order, without transposing it into a
+// concatenated history buffer. Only the last 17 windows are needed for rollback.
+kernel void clover_conv_prefill(const device packed_float3 * hist,
+                                const device float * x,
+                                const device float4 * w,
+                                device float * out,
+                                device packed_float3 * slots,
+                                constant uint & tokens,
+                                uint2 pos [[thread_position_in_grid]]) {
+    const uint c = pos.x;
+    const uint start = pos.y*16;
+    float3 z = start ? float3(x[(start - 3)*8192 + c], x[(start - 2)*8192 + c], x[(start - 1)*8192 + c])
+                     : float3(hist[c]);
+    const float4 coeff = w[c];
+    for (uint t = start; t < min(start + 16, tokens); ++t) {
+        const float4 vals = float4(z, x[t*8192 + c]);
+        // Match the positive-zero accumulator in the four-tap SSM convolution.
+        const uint bits = as_type<uint>(dot(vals, coeff));
+        out[(51 + t)*8192 + c] = as_type<float>(bits == 0x80000000u ? 0u : bits);
+        z = vals.yzw;
+        if (tokens - 1 - t <= 16) {
+            slots[(tokens - 1 - t)*8192 + c] = packed_float3(z);
+        }
+    }
+}
+
+// Keep each 128-channel head in a SIMD group through convolution, SiLU and Q/K normalization.
+kernel void clover_conv_normalize(const device packed_float3 * hist, const device float4 * x, const device float4 * w,
+                                  const device float * alpha, const device float * beta, const device float * dt,
+                                  const device float * decay, device float * joined, device packed_float3 * slots,
+                                  constant uint & tokens, uint2 g [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    device float * out = joined + 51 * 8192;
+    const uint start = 8 * g.y;
+    if (g.x == 64) {
+        for (uint t = start; t < min(tokens, start + 8); ++t) {
+            const uint i = t * 32 + lane;
+            volatile float biased = alpha[i] + dt[lane];
+            const float a = biased;
+            volatile float soft = select(log(1 + exp(a)), a, a > 20);
+            out[8192 * tokens + i] = soft * decay[lane];
+            out[8224 * tokens + i] = 1 / (1 + exp(-beta[i]));
+        }
+        return;
+    }
+    const uint c = g.x * 32 + lane;
+    float4 a, b, d;
+    FOR_UNROLL (uint j = 0; j < 4; ++j) {
+        if (start == 0) {
+            const float3 z = hist[c*4 + j];
+            a[j] = z.x;
+            b[j] = z.y;
+            d[j] = z.z;
+        } else {
+            a[j] = x[(start - 3)*2048 + c][j];
+            b[j] = x[(start - 2)*2048 + c][j];
+            d[j] = x[(start - 1)*2048 + c][j];
+        }
+    }
+    for (uint t = start; t < min(tokens, start + 8); ++t) {
+        const float4 e = x[t*2048 + c];
+        float4 v;
+        FOR_UNROLL (uint j = 0; j < 4; ++j) {
+            const float4 window = float4(a[j], b[j], d[j], e[j]);
+            const uint bits = as_type<uint>(dot(window, w[4*c + j]));
+            v[j] = as_type<float>(bits == 0x80000000u ? 0u : bits);
+            if (tokens - 1 - t <= 16) {
+                slots[(tokens - 1 - t)*8192 + 4*c + j] = packed_float3(window.yzw);
+            }
+        }
+        a = b;
+        b = d;
+        d = e;
+        volatile float4 activated = v / (1 + exp(-v));
+        device float4 * dst = (device float4 *) out;
+        if (g.x < 32) {
+            const float4 u = activated;
+            const float inv = 1.f / sqrt(simd_sum(dot(u, u)) / 128.f + 1e-6f / 128.f);
+            volatile float4 rms = u * inv;
+            dst[(g.x/16 * tokens + t)*512 + c%512] = rms * 0.0883883461356163f;
+        } else {
+            dst[(tokens + t)*1024 + c - 1024] = activated;
+        }
+    }
 }
 
 kernel void kernel_ssm_conv_histories(const device packed_float3 * hist,

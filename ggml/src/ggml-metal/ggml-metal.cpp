@@ -1302,14 +1302,20 @@ static ggml_tensor * clover_recurrent(ggml_backend_dev_t device, ggml_context * 
         return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n;
     };
     const auto dev = (ggml_metal_device_t)device->context;
+    const auto * props = ggml_metal_device_get_props(dev);
+    if (!props->has_tensor || props->device_id != GGML_METAL_DEVICE_M5_PRO) {
+        return nullptr;
+    }
     if (dt) {
         if (ggml_metal_is_ssm_conv_histories(x)) {
-            if (!valid(x, 8192 * 67) || !valid(a, 512) || !valid(b, 512) || !valid(dt, 32) ||
-                !valid(decay, 32) || !ggml_metal_device_supports_kernel(dev, "clover_conv_verify", 32)) {
+            const int n = x->src[1]->ne[1];
+            const char * name = n == 16 ? "clover_conv_verify" : "clover_conv_normalize";
+            if (!valid(x, 8192 * (51 + n)) || !valid(a, 32 * n) || !valid(b, 32 * n) || !valid(dt, 32) ||
+                !valid(decay, 32) || !ggml_metal_device_supports_kernel(dev, name, 32)) {
                 return nullptr;
             }
             ggml_tensor * args[] = {x->src[0], x->src[1], x->src[2], a, b, dt, decay};
-            return ggml_custom_4d(ctx, GGML_TYPE_F32, 8192 * 67 + 1024, 1, 1, 1, args, 7, conv_prepare_metal_only, 1,
+            return ggml_custom_4d(ctx, GGML_TYPE_F32, 8192 * 51 + (8192 + 64) * n, 1, 1, 1, args, 7, conv_prepare_metal_only, 1,
                                   nullptr);
         }
         if (!valid(x, 8192 * 16) || !valid(a, 512) || !valid(b, 512) || !valid(dt, 32) || !valid(decay, 32) ||
@@ -1319,12 +1325,13 @@ static ggml_tensor * clover_recurrent(ggml_backend_dev_t device, ggml_context * 
         ggml_tensor * args[] = {x, a, b, dt, decay};
         return ggml_custom_4d(ctx, GGML_TYPE_F32, 8192 * 16 + 1024, 1, 1, 1, args, 5, recurrent_metal_only, 1, nullptr);
     }
-    if (!valid(x, 4096 * 16) || !valid(a, 128) || !valid(b, 4096 * 16) ||
+    const int n = b ? b->ne[2] : 0;
+    if (!valid(x, 4096 * n) || !valid(a, 128) || !valid(b, 4096 * n) ||
         !ggml_metal_device_supports_kernel(dev, "clover_recurrent_gate", 32)) {
         return nullptr;
     }
     ggml_tensor * args[] = {x, a, b};
-    auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, 128, 32, 16, 1, args, 3, recurrent_metal_only, 1, nullptr);
+    auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, 128, 32, n, 1, args, 3, recurrent_metal_only, 1, nullptr);
     static_assert(sizeof(ggml_custom_op_params) + sizeof(float) <= GGML_MAX_OP_PARAMS);
     memcpy((char *)out->op_params + sizeof(ggml_custom_op_params), &eps, sizeof(float));
     return out;
@@ -1523,11 +1530,14 @@ static void verify_conv_cpu(ggml_tensor * dst, int ith, int nth, void *) {
     const float * x    = static_cast<const float *>(dst->src[1]->data);
     const float * w    = static_cast<const float *>(dst->src[2]->data);
     float *       out  = static_cast<float *>(dst->data);
+    const int n = dst->src[1]->ne[1];
     for (int c = ith; c < 8192; c += nth) {
         float z[3] = { hist[3 * c], hist[3 * c + 1], hist[3 * c + 2] };
-        for (int t = 0; t <= 16; ++t) {
-            memcpy(out + ((16 - t) * 8192 + c) * 3, z, sizeof(z));
-            if (t == 16) {
+        for (int t = 0; t <= n; ++t) {
+            if (n - t <= 16) {
+                memcpy(out + ((n - t) * 8192 + c) * 3, z, sizeof(z));
+            }
+            if (t == n) {
                 break;
             }
             float next  = x[t * 8192 + c];
@@ -1562,13 +1572,22 @@ static ggml_tensor * ggml_metal_ssm_conv_histories(ggml_context * ctx,
     }
     const bool cache_layout = cache->type == GGML_TYPE_F32 && ggml_is_contiguous(cache) &&
                               cache->ne[0] == 24576 && cache->ne[1] == 17;
-    const bool block = ggml_is_matrix(x) && x->ne[0] == 8192 && x->ne[1] == 16;
+    const bool block = ggml_is_matrix(x) && x->ne[0] == 8192 && (x->ne[1] == 16 || x->ne[1] >= 128);
     const bool window = ggml_nelements(history) == 24576 && w->ne[0] == 4 && w->ne[1] == 8192;
     if (!cache_layout || !block || !window) {
         return nullptr;
     }
+    if (x->ne[1] >= 128) {
+        if (!w->buffer || !ggml_backend_buffer_is_metal(w->buffer)) {
+            return nullptr;
+        }
+        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+        if (!dev || !ggml_metal_device_supports_kernel((ggml_metal_device_t) dev->context, "clover_conv_prefill", 128)) {
+            return nullptr;
+        }
+    }
     // Store snapshots first and the convolution output last, both in owned storage.
-    return ggml_custom_4d(ctx, GGML_TYPE_F32, 8192, 3 * 17 + 16, 1, 1, args, 3, verify_conv_cpu, 1, nullptr);
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, 8192, 3 * 17 + x->ne[1], 1, 1, args, 3, verify_conv_cpu, 1, nullptr);
 }
 
 static bool ggml_backend_metal_select_penalized_logits(ggml_backend_t backend, const ggml_tensor * logits,
@@ -1690,6 +1709,9 @@ static bool clover_prepare(ggml_backend_dev_t dev) {
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "clover_prepare") == 0) {
         return (void *) clover_prepare;
+    }
+    if (strcmp(name, "clover_prefill_recurrent") == 0) {
+        return (void *)clover_recurrent;
     }
     if (clover_private) {
         if (strcmp(name, "clover_prepare_experts") == 0) {

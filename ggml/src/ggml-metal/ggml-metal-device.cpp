@@ -589,7 +589,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv(ggml_metal_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op) {
+static ggml_metal_pipeline_with_params gated_delta_net_pipeline(ggml_metal_library_t lib, const ggml_tensor * op, bool fold) {
     char base[256];
     char name[256];
 
@@ -606,7 +606,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     GGML_ASSERT(op->ne[0] == ne20 * ne21);
     GGML_ASSERT(ne20 % 32 == 0);
 
-    snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+    snprintf(base, 256, "kernel_gated_delta_net_%s_%d%s", ggml_type_name(op->src[0]->type), nsg, fold ? "_fold" : "");
     snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d", base, ne20, ne30, K);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -623,8 +623,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     }
 
     res.nsg = nsg;
+    res.nr0 = fold ? 4 : 1;
 
     return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op) {
+    const auto * props = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+    const bool fold = props->device_id == GGML_METAL_DEVICE_M5_PRO && op->src[2]->ne[0] == 128 &&
+                      op->src[2]->ne[1] == 32 && op->src[2]->ne[2] >= 128 &&
+                      op->src[3]->ne[0] == 1 && op->src[5]->ne[1] == 17 &&
+                      op->src[0]->nb[2] % (4*sizeof(float)) == 0 && op->src[1]->nb[2] % (4*sizeof(float)) == 0;
+    if (fold) {
+        auto pipeline = gated_delta_net_pipeline(lib, op, true);
+        if (ggml_metal_pipeline_simd_width(pipeline) == 32 &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 128) {
+            return pipeline;
+        }
+    }
+    return gated_delta_net_pipeline(lib, op, false);
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {

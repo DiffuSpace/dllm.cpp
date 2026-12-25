@@ -798,14 +798,16 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
     };
     using make_recurrent_t = ggml_tensor * (*)(ggml_backend_dev_t, ggml_context *, ggml_tensor *, ggml_tensor *,
                                                ggml_tensor *, ggml_tensor *, ggml_tensor *, float);
-    auto * dev_recurrent = cparams.offload_kqv && n_seq_tokens == 16 && n_seqs == 1 && num_k_heads == 16 &&
+    const bool prefill = cparams.causal_attn && n_seq_tokens >= 128 && cparams.n_rs_seq == 16;
+    auto * dev_recurrent = cparams.offload_kqv && (n_seq_tokens == 16 || prefill) && n_seqs == 1 && num_k_heads == 16 &&
                                            num_v_heads == 32 && head_k_dim == 128 && head_v_dim == 128
                                    ? model.dev_layer(il)
                                    : nullptr;
+    const char * recurrent_op = prefill ? "clover_prefill_recurrent" : "clover_recurrent";
     auto make_recurrent = dev_recurrent ? reinterpret_cast<make_recurrent_t>(ggml_backend_reg_get_proc_address(
-                                                  ggml_backend_dev_backend_reg(dev_recurrent), "clover_recurrent"))
+                                                  ggml_backend_dev_backend_reg(dev_recurrent), recurrent_op))
                                         : nullptr;
-    const bool direct_history = make_recurrent && model.masked_draft_reads_recurrent_state_only() &&
+    const bool direct_history = !prefill && make_recurrent && model.masked_draft_reads_recurrent_state_only() &&
                                 cparams.n_rs_seq == 16 && mctx_cur->get_size() == 1 && mctx_cur->get_head() == 0 && mctx_cur->get_n_rs() == 1 &&
                                 mctx_cur->get_rs_z() < 0 && conv_kernel_size == 4 && conv_channels == 8192 &&
                                 conv_states_all->ne[0] == 3 * conv_channels && conv_states_all->ne[1] == 17 &&
@@ -843,7 +845,8 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
         }
     } else {
         const bool single_sequence = n_seqs == 1 && mctx_cur->get_head() == 0 && mctx_cur->get_size() == 1;
-        const bool rollback_block = n_seq_tokens == 16 && cparams.n_rs_seq == 16 && conv_states_all->ne[1] == 17;
+        const bool rollback_block = (n_seq_tokens == 16 || prefill) &&
+                                    cparams.n_rs_seq == 16 && conv_states_all->ne[1] == 17;
         if (single_sequence && rollback_block && conv_channels == 8192 && conv_kernel_size == 4) {
             using fn  = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *);
             auto reg  = ggml_backend_dev_backend_reg(model.dev_layer(il));
@@ -861,7 +864,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
                                               : nullptr;
                     if (combined) {
                         joined = combined;
-                        prepared = ggml_view_1d(ctx0, joined, 8192 * 16 + 1024, cache_bytes);
+                        prepared = ggml_view_1d(ctx0, joined, (8192 + 64) * n_seq_tokens, cache_bytes);
                     } else {
                         direct_conv = ggml_view_2d(ctx0, joined, conv_channels, n_seq_tokens,
                                                    conv_channels * sizeof(float), cache_bytes);
@@ -953,14 +956,14 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
     if (prepared) {
         auto view = [&](int channels, int heads, size_t offset) {
             const size_t stride = channels * sizeof(float);
-            return ggml_view_4d(ctx0, prepared, channels, heads, 16, 1, stride, stride * heads, stride * heads * 16,
-                                offset * sizeof(float));
+            return ggml_view_4d(ctx0, prepared, channels, heads, n_seq_tokens, 1, stride, stride * heads,
+                                stride * heads * n_seq_tokens, offset * sizeof(float));
         };
         q_conv = view(128, 16, 0);
-        k_conv = view(128, 16, 2048 * 16);
-        v_conv = view(128, 32, 4096 * 16);
-        gate = view(1, 32, 8192 * 16);
-        beta = view(1, 32, 8192 * 16 + 512);
+        k_conv = view(128, 16, 2048 * n_seq_tokens);
+        v_conv = view(128, 32, 4096 * n_seq_tokens);
+        gate = view(1, 32, 8192 * n_seq_tokens);
+        beta = view(1, 32, 8224 * n_seq_tokens);
     }
 
     if (num_k_heads != num_v_heads && (preview || !cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
