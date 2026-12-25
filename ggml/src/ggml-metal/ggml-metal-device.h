@@ -330,6 +330,7 @@ bool ggml_metal_is_ssm_conv_histories(const struct ggml_tensor * op);
 bool ggml_metal_is_ssm_conv_bidirectional(const struct ggml_tensor * op);
 
 bool ggml_metal_is_input_panels(const struct ggml_tensor * op);
+bool ggml_metal_is_gate_up(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * glu);
 bool ggml_metal_is_router_shared_projections(const struct ggml_tensor * op);
 
 bool ggml_metal_clover_active(void);

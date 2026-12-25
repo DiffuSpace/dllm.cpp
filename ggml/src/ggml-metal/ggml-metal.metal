@@ -9842,6 +9842,47 @@ kernel void kernel_mul_mm_id_map0(
         threadgroup   char * shmem [[threadgroup(0)]],
         ushort tpitg[[thread_position_in_threadgroup]],
         ushort   ntg[[threads_per_threadgroup]]) {
+    if (ne20 == 8 && ntg == 256 && args.ne21 >= 128) {
+        // Scatter each token once. The following products write back by token
+        // and expert rank, so the order within each expert is immaterial.
+        threadgroup atomic_uint * counts = (threadgroup atomic_uint *) shmem;
+        atomic_store_explicit(counts + tpitg, 0, memory_order_relaxed);
+        if (tpitg == 0) {
+            atomic_store_explicit(counts + ntg, 0, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tpitg; i < args.ne21; i += ntg) {
+            device const int * experts = (device const int *) (src2 + i*args.nb21);
+            FOR_UNROLL(short j = 0; j < ne20; ++j) {
+                const uint e = experts[j];
+                if (e >= ntg) {
+                    continue;
+                }
+                const uint slot = atomic_fetch_add_explicit(counts + e, 1, memory_order_relaxed);
+                if (slot < args.ne21) {
+                    ((device int *) hids)[e*args.ne21 + slot] = i*ne20 + j;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Each nonempty 32-token tile gets one entry, regardless of how
+        // skewed the routing is. The last counter reserves the tile range.
+        const uint count = atomic_load_explicit(counts + tpitg, memory_order_relaxed);
+        const uint n = min(count, uint(args.ne21));
+        const uint tiles = (n + 31)/32;
+        const uint off = atomic_fetch_add_explicit(counts + ntg, tiles, memory_order_relaxed);
+        device uint * map = (device uint *) htpe;
+        map[tpitg] = n;
+        for (uint i = 0; i < tiles; ++i) {
+            map[ntg + 1 + off + i] = i*ntg + tpitg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tpitg == 0) {
+            map[ntg] = atomic_load_explicit(counts + ntg, memory_order_relaxed);
+        }
+        return;
+    }
     const short ide = tpitg; // expert id
 
     uint32_t n_all = 0;
@@ -9926,9 +9967,18 @@ kernel void kernel_mul_mm_id(
     constexpr int NL0 = NK/16;
     constexpr int NL1 = NK/8;
 
-    const int im = tgpig.z; // expert
+    int im = tgpig.z;
+    int r1 = tgpig.x*NR1;
+    if (args.ne02 == 256 && args.ne20 == 8 && args.ne21 >= 128) {
+        device const uint * map = (device const uint *) htpe + args.ne02;
+        if (tgpig.z >= map[0]) {
+            return;
+        }
+        const uint tile = map[1 + tgpig.z];
+        im = tile % args.ne02;
+        r1 = (tile / args.ne02)*NR1;
+    }
     const int r0 = tgpig.y*NR0;
-    const int r1 = tgpig.x*NR1;
 
     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
@@ -10208,6 +10258,70 @@ kernel void kernel_mul_mm_id(
         }
     }
 }
+
+#ifdef GGML_METAL_HAS_TENSOR
+// Each 32 x 64 tile places matching gate and up columns side by side.
+kernel void clover_gate_up(
+        constant uint & tokens,
+        device const block_q4_0 * gate, device const block_q4_0 * up,
+        device const float * x, device const uint * counts, device const uint * ids,
+        device float2 * dst,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (group.y >= counts[256]) {
+        return;
+    }
+    const uint tile = counts[257 + group.y];
+    const uint expert = tile%256;
+    const uint first = tile/256*32;
+    const uint rows = min(32u, counts[expert] - first);
+    const uint col = group.x*64;
+    ids += expert*tokens + first;
+    x += (ids[min(rows - 1, uint(tid/4))]/8)*2048 + (tid%4)*8;
+    device const block_q4_0 * w = (tid < 64 ? gate : up) + (expert*512 + col + tid%64)*64;
+
+    threadgroup half weights[2][128*32];
+    threadgroup half input[2][32*32];
+    using namespace mpp::tensor_ops;
+    constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto lhs = tensor(&input[0][0], dextents<int, 2>(32, 64));
+    auto rhs = tensor(&weights[0][0], dextents<int, 2>(32, 256));
+    auto acc = mm.get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
+    for (int k = 0; k < 64; ++k) {
+        const int page = k%2;
+        // Decode both nibbles of the same four bytes together. Keep the
+        // half-rounded high scale and zero point from dequantize_q4_0.
+        const half d = w[k].d;
+        const float hi = d / 16.h;
+        const float bias = -8.h * d;
+        auto tile = (threadgroup half4 *) weights[page] + tid*8;
+        FOR_UNROLL (int j = 0; j < 4; ++j) {
+            const uchar4 q = *(device const packed_uchar4 *)(w[k].qs + 4*j);
+            tile[j]     = half4(float4(q & 0x0f)*float(d) + bias);
+            tile[j + 4] = half4(float4(q & 0xf0)*hi + bias);
+        }
+        ((threadgroup half2x4 *) input[page])[tid] = half2x4(*(device const float2x4 *)(x + k*32));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto a = lhs.slice<32, 32>(0, page*32);
+        auto b = rhs.slice<32, 128>(0, page*128);
+        mm.run(a, b, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Both weight pages are dead. Reuse their storage for the 32 x 128 FP32 result.
+    threadgroup float2 * values = (threadgroup float2 *) weights;
+    auto out = tensor((threadgroup float *) values, dextents<int, 2>(128, 32));
+    acc.store(out);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < rows; r += 4) {
+        const float2 a = values[r*64 + lane];
+        const float2 b = values[r*64 + lane + 32];
+        dst[ids[r]*256 + col/2 + lane] = (a / (1.0f + exp(-a)))*b;
+    }
+}
+#endif
 
 #define QK_NL 16
 

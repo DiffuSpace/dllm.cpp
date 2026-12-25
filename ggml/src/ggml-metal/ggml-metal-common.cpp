@@ -8,6 +8,20 @@
 #include <cstdlib>
 #include <vector>
 
+bool ggml_metal_is_gate_up(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * glu) {
+    if (gate->op != GGML_OP_MUL_MAT_ID || up->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU ||
+        glu->src[0] != gate || glu->src[1] != up || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1]) {
+        return false;
+    }
+
+    const auto * x = gate->src[1];
+    const auto * w = gate->src[0];
+    return up->src[1] == x && up->src[2] == gate->src[2] && x->ne[1] == 1 && x->type == GGML_TYPE_F32 &&
+           w->ne[0] == 2048 && w->ne[1] == 512 && w->ne[2] == 256 && gate->ne[1] == 8 && gate->ne[2] >= 128 &&
+           w->type == GGML_TYPE_Q4_0 && up->src[0]->type == w->type && ggml_are_same_shape(w, up->src[0]) &&
+           ggml_is_contiguous(w) && ggml_is_contiguous(up->src[0]) && ggml_is_contiguous(x) && ggml_is_contiguous(glu);
+}
+
 // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
 // the type indicates whether it is a source range (i.e. ops read data from it) or a destination range (i.e. ops write data to it)
 struct ggml_mem_range {
@@ -463,6 +477,18 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             /*.node =*/ gf->nodes[i],
             /*.fused =*/ {},
         };
+
+        if (node.op() == GGML_OP_MUL_MAT_ID && i + 2 < n) {
+            const ggml_op pattern[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+            const int indices[] = { i, i + 1, i + 2 };
+            if (ggml_metal_is_gate_up(node.node, gf->nodes[i + 1], gf->nodes[i + 2]) &&
+                ggml_can_fuse_subgraph_ext(gf, indices, 3, pattern, indices + 2, 1)) {
+                node.add_fused(gf->nodes[++i]);
+                node.add_fused(gf->nodes[++i]);
+                nodes.push_back(std::move(node));
+                continue;
+            }
+        }
 
         if (node.op() == GGML_OP_PAD && i + 4 < n) {
             const ggml_op pattern[] = { GGML_OP_PAD, GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW,

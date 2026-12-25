@@ -3275,12 +3275,22 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// At most one partial tile per expert in addition to the full 32-token tiles.
+static int64_t mul_mat_id_tile_capacity(const ggml_tensor * op) {
+    const int64_t experts = op->src[0]->ne[2];
+    const int64_t used    = op->src[2]->ne[0];
+    const int64_t tokens  = op->src[2]->ne[1];
+    return experts == 256 && used == 8 && tokens >= 128 ? experts + tokens*used/32 : 0;
+}
+
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
 
-    return ggml_type_size(GGML_TYPE_I32)*ne02;
+    // Per-expert counts, optionally followed by the tile count and tile indices.
+    const int64_t tiles = mul_mat_id_tile_capacity(op);
+    return ggml_type_size(GGML_TYPE_I32)*(ne02 + (tiles ? 1 + tiles : 0));
 }
 
 // Two tables of 128 entries hold slots and pair descriptors. The last three
@@ -3332,6 +3342,30 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
                 mul_mat_id_pairs_size + packed - ggml_metal_op_mul_mat_id_extra_tpe(op));
     }
     return ggml_type_size(GGML_TYPE_I32)*ne02*ne21;
+}
+
+static bool can_fuse_gate_up(ggml_metal_op_t ctx, int idx) {
+    const ggml_op pattern[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+    if (!ctx->can_fuse_to_last(idx, pattern, 3)) {
+        return false;
+    }
+
+    const auto * gate = ctx->node(idx);
+    const auto * up   = ctx->node(idx + 1);
+    const auto * glu  = ctx->node(idx + 2);
+    if (!ggml_metal_is_gate_up(gate, up, glu) || ggml_metal_repacked(gate->src[0]) || ggml_metal_repacked(up->src[0])) {
+        return false;
+    }
+
+    // Fusion extends the projection inputs' lifetimes through the final store.
+    const auto dst = ggml_metal_get_buffer_id(glu);
+    for (const auto * src : { gate->src[0], up->src[0], gate->src[1] }) {
+        const auto buf = ggml_metal_get_buffer_id(src);
+        if (buf.metal == dst.metal && dst.offs < buf.offs + ggml_nbytes(src) && buf.offs < dst.offs + ggml_nbytes(glu)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
@@ -3479,6 +3513,25 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         // this barrier is always needed because the next kernel has to wait for the id maps to be computed
         ggml_metal_op_concurrency_reset(ctx);
 
+        // Use one expert map for both projections and write only the SwiGLU result.
+        const auto tiles = mul_mat_id_tile_capacity(op);
+        const char * name = "clover_gate_up";
+        if (tiles && ctx->use_fusion && props_dev->has_tensor &&
+            props_dev->device_id == GGML_METAL_DEVICE_M5_PRO && can_fuse_gate_up(ctx, idx) &&
+            ggml_metal_device_supports_kernel(ctx->dev, name, 128)) {
+            uint32_t tokens = ne21;
+            ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_compile_pipeline(lib, name, name, nullptr));
+            ggml_metal_encoder_set_bytes   (enc, &tokens, sizeof(tokens), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ctx->node(idx + 1)->src[0]), 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  4);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids,  5);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ctx->node(idx + 2)), 6);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 8, tiles, 1, 128, 1, 1);
+            return 3;
+        }
+
         {
             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
 
@@ -3513,7 +3566,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
+            if (tiles) {
+                ggml_metal_encoder_dispatch_threadgroups(enc, 1, (ne01 + 63)/64, tiles, 128, 1, 1);
+            } else {
+                ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
+            }
         }
     } else {
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
@@ -5439,7 +5496,8 @@ int ggml_metal_op_argsort(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
     const bool descending = op->op == GGML_OP_ARGSORT && op->op_params[0] == GGML_SORT_ORDER_DESC;
-    const bool block = ggml_is_matrix(op->src[0]) && ne00 == 256 && ne01 == 16;
+    const bool prefill = ne01 >= 128 && ggml_metal_device_get_props(ctx->dev)->device_id == GGML_METAL_DEVICE_M5_PRO;
+    const bool block = ggml_is_matrix(op->src[0]) && ne00 == 256 && (ne01 == 16 || prefill);
     const bool input_rows = op->src[0]->type == GGML_TYPE_F32 && nb00 == sizeof(float) && nb01 % sizeof(float) == 0;
     const bool output_ids = op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) && ne0 > 0 && ne0 <= 256;
     if (descending && block && input_rows && output_ids) {
@@ -5452,7 +5510,7 @@ int ggml_metal_op_argsort(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 1);
             uint32_t dims[] = { (uint32_t) (nb01 / 4), (uint32_t) ne0 };
             ggml_metal_encoder_set_bytes(enc, dims, sizeof(dims), 2);
-            ggml_metal_encoder_dispatch_threadgroups(enc, 16, 1, 1, 256, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne01, 1, 1, 256, 1, 1);
             return 1;
         }
     }
