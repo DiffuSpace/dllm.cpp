@@ -474,14 +474,19 @@ static int ggml_metal_op_experts(ggml_metal_op_t ctx, const ggml_tensor * node, 
     return 1;
 }
 
+static bool clover_norm_rows(ggml_metal_op_t ctx, int64_t rows) {
+    return rows == 16 ? ggml_metal_clover_active() :
+           rows >= 128 && ggml_metal_device_get_props(ctx->dev)->device_id == GGML_METAL_DEVICE_M5_PRO;
+}
+
 // Keep the residual as a separate output. The only intermediate without
 // an external reader is RMS_NORM, which the existing MUL fusion also elides.
 static bool clover_add_norm(ggml_metal_op_t ctx, int idx) {
-    if (!ggml_metal_clover_active() || !ctx->use_fusion || idx + 2 >= ctx->n_nodes()) {
+    if (!ctx->use_fusion || idx + 2 >= ctx->n_nodes()) {
         return false;
     }
     const auto * sum = ctx->node(idx);
-    if (sum->ne[0] != 2048 || sum->ne[1] != 16 || !ggml_is_matrix(sum)) {
+    if (sum->ne[0] != 2048 || !clover_norm_rows(ctx, sum->ne[1]) || !ggml_is_matrix(sum)) {
         return false;
     }
     const ggml_op pair[] = {GGML_OP_RMS_NORM, GGML_OP_MUL};
@@ -532,20 +537,20 @@ static bool clover_add_norm(ggml_metal_op_t ctx, int idx) {
     }
     float eps = ggml_get_op_params_f32(norm, 0);
     ggml_metal_encoder_set_bytes(ctx->enc, &eps, sizeof(eps), 5);
-    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 16, 1, 1, 512, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, sum->ne[1], 1, 1, 512, 1, 1);
     return true;
 }
 
 static bool clover_moe_norm(ggml_metal_op_t ctx, int idx, const ggml_tensor ** buffers, uint32_t * dims) {
     const ggml_op pair[] = {GGML_OP_RMS_NORM, GGML_OP_MUL};
-    if (!ggml_metal_clover_active() || idx + 1 >= ctx->n_nodes() || !ctx->can_fuse(idx, pair, 2)) {
+    if (idx + 1 >= ctx->n_nodes() || !ctx->can_fuse(idx, pair, 2)) {
         return false;
     }
     const auto * norm = ctx->node(idx);
     const auto * mul = ctx->node(idx + 1);
     const auto * sum = buffers[4];
     if (norm->src[0] != sum || mul->src[0] != norm || !ggml_are_same_shape(mul, sum) || !ggml_is_matrix(sum) ||
-        sum->ne[0] != 2048 || sum->ne[1] != 16 || mul->src[1]->ne[0] != 2048 || ggml_nelements(mul->src[1]) != 2048) {
+        sum->ne[0] != 2048 || !clover_norm_rows(ctx, sum->ne[1]) || mul->src[1]->ne[0] != 2048 || ggml_nelements(mul->src[1]) != 2048) {
         return false;
     }
     const ggml_tensor * all[] = {buffers[0], buffers[1], buffers[2], buffers[3], sum, mul->src[1], mul};
@@ -585,7 +590,7 @@ static bool clover_moe_norm(ggml_metal_op_t ctx, int idx, const ggml_tensor ** b
     float eps = ggml_get_op_params_f32(norm, 0);
     ggml_metal_encoder_set_bytes(ctx->enc, dims, sizeof(uint32_t) * 2, 7);
     ggml_metal_encoder_set_bytes(ctx->enc, &eps, sizeof(eps), 8);
-    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 16, 1, 1, 512, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, sum->ne[1], 1, 1, 512, 1, 1);
     return true;
 }
 
@@ -615,7 +620,10 @@ static int ggml_metal_op_moe_sum(ggml_metal_op_t ctx, int idx) {
         }
     }
     const ggml_tensor * buffers[] = {node->src[0], node->src[1], shared, residual, sum};
-    uint32_t dims[] = {uint32_t(node->src[0]->ne[1]), uint32_t(ggml_metal_verify_rows(node->src[0]->view_src))};
+    const uint32_t rows = node->ne[1];
+    // Only speculative blocks can have an uncomputed suffix.
+    const uint32_t live = rows == 16 ? ggml_metal_verify_rows(node->src[0]->view_src) : rows;
+    uint32_t dims[] = {uint32_t(node->src[0]->ne[1]), live};
     if (n_fuse == 3 && clover_moe_norm(ctx, idx + 3, buffers, dims)) {
         return 5;
     }
@@ -626,7 +634,7 @@ static int ggml_metal_op_moe_sum(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(buffers[i]), i);
     }
     ggml_metal_encoder_set_bytes(ctx->enc, dims, sizeof(dims), 5);
-    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 2048 / 128, 16, 1, 128, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 2048 / 128, rows, 1, 128, 1, 1);
     return n_fuse;
 }
 

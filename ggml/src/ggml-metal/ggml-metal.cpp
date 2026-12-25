@@ -1456,8 +1456,10 @@ static bool clover_build_experts(ggml_context * ctx, ggml_tensor * sum, int * li
 
 static ggml_tensor * ggml_moe_sum(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * weights) {
     const auto used = experts->ne[1];
-    const bool block = experts->ne[0] == 2048 && (used == 6 || used == 8) && experts->ne[2] == 16 && experts->ne[3] == 1;
-    const bool scalar_weights = weights->ne[0] == 1 && weights->ne[1] == used && weights->ne[2] == 16 && weights->ne[3] == 1;
+    const auto rows = experts->ne[2];
+    const bool supported = (rows == 16 && (used == 6 || used == 8)) || (rows >= 128 && used == 8);
+    const bool block = supported && experts->ne[0] == 2048 && experts->ne[3] == 1;
+    const bool scalar_weights = weights->ne[0] == 1 && weights->ne[1] == used && weights->ne[2] == rows && weights->ne[3] == 1;
     const bool f32 = experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32;
     if (!block || !scalar_weights || !f32 || !ggml_is_contiguous(experts) || !ggml_is_contiguous(weights)) {
         return nullptr;

@@ -1902,7 +1902,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_down_scaled", il);
     }
 
-    if (!weight_before_ffn && !cparams.warmup && !moe_slots && down_exps && down_exps->buffer) {
+    if ((n_tokens == 16 || (arch == LLM_ARCH_CLOVER_MOE && n_tokens >= 128)) &&
+        !weight_before_ffn && !cparams.warmup && !moe_slots && down_exps && down_exps->buffer) {
         auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(down_exps->buffer));
         if (dev) {
             using make_t = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *);

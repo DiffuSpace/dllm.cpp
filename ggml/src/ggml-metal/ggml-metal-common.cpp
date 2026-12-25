@@ -517,7 +517,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
                 // Keep the next layer's normalization beside the expert sum.
                 // The unnormalized residual remains live across attention.
                 const ggml_op pair[] = {GGML_OP_RMS_NORM, GGML_OP_MUL};
-                if (ggml_metal_clover_active() && i + 2 < n && gf->nodes[i + 1]->src[0] == node.dst() &&
+                if ((ggml_metal_clover_active() || node.dst()->ne[1] >= 128) && i + 2 < n && gf->nodes[i + 1]->src[0] == node.dst() &&
                     gf->nodes[i + 2]->src[0] == gf->nodes[i + 1] && ggml_can_fuse(gf, i + 1, pair, 2)) {
                     node.other_output = node.dst();
                     node.add_fused(gf->nodes[++i]);
