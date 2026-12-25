@@ -4113,19 +4113,23 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (ggml_metal_clover_active() && nqptg == 1 && nhptg == 1 && ncpsg == 32 && ne00 == 256 &&
             ne10 == 256 && ne20 == 256 && ne01 == 16 && ne02 == 16 && ne03 == 1 && ne12 == 2 && ne13 == 1 && ne23 == 1 && has_mask && !has_sinks &&
             !has_bias && !has_scap && !has_kvpad && ne21 == ne11 && ne31 >= 16 && ne32 == 1 && ne33 == 1 && ne11 > 0 &&
-            ne11 <= 4096 && ne11 % 32 == 0 && nwg == 32 && nsg <= 2 && op->src[0]->type == GGML_TYPE_F32 &&
+            ne11 % 32 == 0 && nwg == 32 && nsg <= 4 && op->src[0]->type == GGML_TYPE_F32 &&
             op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 && nb00 == 4 && nb10 == 2 &&
             nb20 == 2 && nb30 == 2 && nb01 % 16 == 0 && nb02 % 16 == 0 && nb11 == 1024 && nb21 == 1024 &&
             nb12 % 8 == 0 && nb22 % 8 == 0 && ggml_is_contiguous(op)) {
-            const int heads = ne11 <= 1024 ? 2 : 8;
-            const int groups = nsg * heads / 2;
+            const int heads = nsg == 4 ? 4 : (ne11 <= 1024 ? 2 : 8);
+            const int groups = nsg == 4 ? 4 : nsg * heads / 2;
             const bool bounded = ne11 <= 2048 * nsg && (ne11 > 1024 || nsg == 1);
-            const char * name = bounded ? (ne11 <= 1024 ? "clover_pairs_first"
-                                           : nsg == 1   ? "clover_pairs_next"
-                                                        : "clover_pairs_last")
-                                : (ne11 <= 1024 ? "clover_pairs_short"
-                                           : nsg == 1   ? "clover_pairs_one"
-                                                        : "clover_pairs_two");
+            const char * name;
+            if (nsg == 4) {
+                name = "clover_pairs_four";
+            } else if (ne11 <= 1024) {
+                name = bounded ? "clover_pairs_first" : "clover_pairs_short";
+            } else if (nsg == 1) {
+                name = bounded ? "clover_pairs_next" : "clover_pairs_one";
+            } else {
+                name = bounded ? "clover_pairs_last" : "clover_pairs_two";
+            }
             auto main = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
             const bool channels = ggml_metal_device_supports_kernel(ctx->dev, "clover_fa_channels", 64);
             const char * mn = channels ? "clover_fa_channels" : "clover_fa_flat";
