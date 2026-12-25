@@ -514,6 +514,10 @@ llama_model_clover_moe::graph::graph(const llama_model_clover_moe & model, const
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+            if (!cur) {
+                inpL = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+                break;
+            }
         }
 
         if (il == n_layer - 1 && inp_out_ids) {
@@ -689,6 +693,13 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
     cb(Vcur, "Vcur", il);
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+
+    // Intermediate prefill batches only need the final layer's cache writes.
+    if (il == n_layer - 1 && n_outputs == 0 && cparams.causal_attn && !inp->self_k_rot && !inp->self_v_rot) {
+        ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
+        return nullptr;
+    }
 
     cur = build_attn(inp,
             nullptr, nullptr, nullptr,

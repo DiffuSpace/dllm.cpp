@@ -544,7 +544,7 @@ struct ggml_metal_device {
     ggml_metal_library_t library;
 
     struct ggml_metal_device_props props;
-    int weight_tile_layout;  // 0 unknown, -1 unsupported, bit 0 standard, bit 1 wide
+    int weight_tile_layout;  // 0 unknown, -1 unsupported, bit 0 standard, bit 1 wide, bit 2 ordered QK
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
@@ -2135,7 +2135,8 @@ static bool supports_weight_tile_layout(ggml_metal_device_t dev) {
     return dev->weight_tile_layout > 0;
 }
 
-bool ggml_metal_supports_wide_inputs(ggml_metal_device_t dev) { return dev->weight_tile_layout == 3; }
+bool ggml_metal_supports_wide_inputs(ggml_metal_device_t dev) { return dev->weight_tile_layout > 0 && (dev->weight_tile_layout & 2); }
+bool ggml_metal_supports_ordered_qk(ggml_metal_device_t dev)  { return dev->weight_tile_layout > 0 && (dev->weight_tile_layout & 4); }
 
 struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *    t,
                                                     enum ggml_metal_weight_layout layout,

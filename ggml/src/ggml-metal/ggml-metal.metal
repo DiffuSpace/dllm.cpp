@@ -11933,6 +11933,53 @@ template <int K, int rows = 16> inline bool clover_wide_layout() {
     return true;
 }
 
+using clover_qk_mm = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(32, 32, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+    execution_simdgroups<1>>;
+
+inline auto clover_qk_accumulator(thread clover_qk_mm & mm) {
+    using L = decltype(mm.get_left_input_cooperative_tensor<half, half, float>());
+    using R = decltype(mm.get_right_input_cooperative_tensor<half, half, float>());
+    return mm.get_destination_cooperative_tensor<L, R, float>();
+}
+
+// Each lane holds four rows of four features. Q and K use different fragment orders.
+constexpr int clover_q_index(int r, int f) { return r/2*16 + f/2*8 + r%2*4 + f%2*2; }
+constexpr int clover_k_index(int r, int f) { return f/2*16 + r*4 + f%2*2; }
+
+// Verify both the fragment mapping and FP32 rounding after each addition.
+inline bool clover_ordered_qk(ushort lane) {
+    clover_qk_mm mm;
+    auto lhs = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto rhs = mm.get_right_input_cooperative_tensor<half, half, float>();
+    auto acc = clover_qk_accumulator(mm);
+    if (lhs.get_capacity() != 32 || rhs.get_capacity() != 32 || acc.get_capacity() != 32) {
+        return false;
+    }
+    bool ok = true;
+    for (int r = 0; r < 4; ++r) {
+        for (int f = 0; f < 4; ++f) {
+            const int i = clover_q_index(r, f);
+            const int j = clover_k_index(r, f);
+            const auto q = lhs.get_multidimensional_index(i);
+            const auto k = rhs.get_multidimensional_index(j);
+            const uint row = lane/16*4 + lane%8/2 + r*8;
+            const uint col = lane%2*4 + lane/8%2*8 + f/2*16 + f%2*2;
+            ok &= q[0] == col && q[1] == row && k[0] == col && k[1] == row;
+            lhs[i] = (lane & 8) ? 0 : (col == 0 ? 4096 : 1);
+            rhs[j] = col == 0 ? 4096 : 1;
+            lhs[i + 1] = rhs[j + 1] = 0;
+        }
+    }
+    // Individually adding ones to 2^24 leaves it unchanged.
+    mm.run(lhs, rhs, acc);
+    for (int i = 0; i < 32; ++i) {
+        ok &= acc[i] == 0x1p24f;
+    }
+    return ok;
+}
+
 kernel void clover_check_slab(device uint * supported, ushort lane [[thread_index_in_simdgroup]]) {
     // Reinterpreting low bits as half requires half subnormals to survive conversion.
     float2 pair = float2(as_type<half2>(uint(lane + 1) * 0x00100001u));
@@ -11942,8 +11989,9 @@ kernel void clover_check_slab(device uint * supported, ushort lane [[thread_inde
     bool all_lanes = simd_all(ok);
     bool wide = simd_all(clover_wide_layout<32>() && clover_wide_layout<64>() && clover_wide_layout<128>() &&
                          clover_wide_layout<32, 8>() && clover_wide_layout<128, 8>());
+    const bool ordered = simd_all(clover_ordered_qk(lane));
     if (lane == 0) {
-        *supported = all_lanes ? (wide ? 3u : 1u) : 0u;
+        *supported = all_lanes ? (1u | (wide ? 2u : 0u) | (ordered ? 4u : 0u)) : 0u;
     }
 }
 
@@ -14033,3 +14081,239 @@ kernel void clover_pack_indexed(device ushort * data, const device clover_scale_
 typedef decltype(clover_pack_indexed<1>) clover_pack_indexed_t;
 template [[host_name("clover_pack_indexed_down")]] kernel clover_pack_indexed_t clover_pack_indexed<1>;
 template [[host_name("clover_pack_indexed_gate")]] kernel clover_pack_indexed_t clover_pack_indexed<4>;
+
+#ifdef GGML_METAL_HAS_TENSOR
+// Scratch holds [K | V | Q], in units of half2. Each KV plane has two
+// heads of 128 pairs per token. Eight rows per group fill a 32-row Q/K tile.
+// Group adjacent pairs four features apart into one half4 for the QK product.
+kernel void clover_prefill_pack(
+        constant ggml_metal_kargs_flash_attn_ext & a,
+        device const half * k, device const half * v, device half2 * tiles,
+        device const char * q,
+        uint group [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint kv_groups = 2*a.ne11/8;
+    const bool query = group >= kv_groups;
+    const uint tile = query ? group - kv_groups : group;
+    const uint rows = query ? a.ne01 : a.ne11;
+    const uint head = tile*8/rows;
+    const uint row  = tile*8%rows;
+
+    device half2 * out = tiles + (query ? a.ne11*512 : 0) + tile/4*4096;
+    const uint r = lane/4;
+    const uint p = lane%4;
+    const uint offset = ((r*2 + p%2)*4 + tile%4)*2 + p/2;
+    FOR_UNROLL (int i = 0; i < 8; ++i) {
+        const uint d = sg + 4*i;
+        const uint col = d*4 + p;
+        out[d*128 + offset] = query
+            ? half2(((device const float2 *)(q + head*a.nb02 + (row+r)*a.nb01))[col])
+            : ((device const half2 *)(k + head*(a.nb12/2) + (row+r)*a.ns10))[col];
+    }
+    if (query) {
+        return;
+    }
+
+    // V stays in SIMD matrix order.
+    v += row*a.ns20 + head*(a.nb22/2);
+    FOR_UNROLL (int i = 0; i < 8; ++i) {
+        const uint d = sg + 4*i;
+        const uint index = ((row/8*2 + head)*32 + d)*32 + lane;
+        simdgroup_half8x8 vt;
+        simdgroup_load(vt, v + 8*d, a.ns20);
+        tiles[index + a.ne11*256] = half2(vt.thread_elements()[0], vt.thread_elements()[1]);
+    }
+}
+
+template<int stride>
+inline void clover_prefill_scores(device const half4 * q, device const half4 * k,
+                                  threadgroup float * score, ushort sg, ushort lane) {
+    clover_qk_mm mm;
+    auto acc = clover_qk_accumulator(mm);
+    const uint offset = (lane%8 + lane/16*8)*4;
+    q += offset;
+    k += offset + sg*32*64;
+
+    // Only positions 0, 2, 4 and 6 in each group of 16 contribute. On M5 Pro
+    // this preserves the sequential FP32 additions of the SIMD dot product.
+    #pragma unroll 8
+    for (int d = 0; d < 32; ++d) {
+        // Keep operand lifetimes within one step to limit register pressure.
+        auto lhs = mm.get_left_input_cooperative_tensor<half, half, float>();
+        auto rhs = mm.get_right_input_cooperative_tensor<half, half, float>();
+        FOR_UNROLL (int t = 0; t < 4; ++t) {
+            half4 x = q[d*64 + t];
+            const half4 y = k[d*64 + t];
+            if (lane & 8) {
+                x = 0.0h;
+            }
+            FOR_UNROLL (int j = 0; j < 4; ++j) {
+                const int qi = clover_q_index(t, j);
+                const int ki = clover_k_index(t, j);
+                lhs[qi] = x[j];
+                rhs[ki] = y[j];
+                lhs[qi + 1] = rhs[ki + 1] = 0;
+            }
+        }
+        mm.run(lhs, rhs, acc);
+    }
+    auto dst = tensor(score, dextents<int, 2>(64, 32), array<int, 2>{1, stride});
+    acc.store(dst.slice(sg*32, 0));
+}
+
+template<int stride>
+inline void clover_prefill_values(thread simdgroup_float8x8 (&acc)[4][4],
+                                  threadgroup const float (*prev)[8*stride],
+                                  threadgroup const float (*scale)[8],
+                                  device const half2 * val, ushort sg, ushort row) {
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        FOR_UNROLL (int j = 0; j < 4; ++j) {
+            acc[i][j].thread_elements()[0] *= scale[i][row];
+            acc[i][j].thread_elements()[1] *= scale[i][row];
+        }
+    }
+    // Keep the eight value tiles in order without expanding all 128 matrix products.
+    #pragma clang loop unroll(disable)
+    for (int t = 0; t < 8; ++t) {
+        FOR_UNROLL (int j = 0; j < 4; ++j) {
+            simdgroup_half8x8 vt;
+            const half2 v = val[t*2048 + (sg + j*8)*32];
+            vt.thread_elements()[0] = v.x;
+            vt.thread_elements()[1] = v.y;
+            FOR_UNROLL (int i = 0; i < 4; ++i) {
+                simdgroup_float8x8 pt;
+                simdgroup_load(pt, prev[i] + t*8, stride);
+                simdgroup_multiply_accumulate(acc[i][j], pt, vt, acc[i][j]);
+            }
+        }
+    }
+}
+
+// Two SIMD groups compute the next QK tile while eight consume the previous tile.
+kernel void clover_prefill_attn(
+        constant ggml_metal_kargs_flash_attn_ext & a,
+        device const half2 * tiles, device const char * mask,
+        device const char * blk, device float * dst, constant int & selected,
+        uint2 g [[threadgroup_position_in_grid]],
+        ushort sid [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int producers = 2;
+    const bool producer = sid < producers;
+    const int sg = producer ? 0 : sid - producers;
+    constexpr int stride = 64 + 16; // Pad the score rows for matrix stores.
+    threadgroup float scores[2][4][8*stride];
+    threadgroup float scale[4][8];
+    simdgroup_float8x8 acc[4][4];
+    float sum[4], maximum[4];
+
+    const uint blocks = a.ne11/64;
+    const uint row = (lane/16)*4 + (lane%8)/2;
+    mask += g.x*32*a.nb31;
+    blk  += g.x*4*blocks;
+    dst  += (g.x*32*16 + g.y)*256;
+
+    if (selected >= 0 && uint(selected)/32 != g.x) {
+        // Subsequent row-wise operations still read the whole output.
+        for (uint i = sid; i < 32; i += 8 + producers) {
+            ((device float4 *) dst)[i*1024 + lane] = 0.0f;
+            ((device float4 *) dst)[i*1024 + lane + 32] = 0.0f;
+        }
+        return;
+    }
+    device const half2 * values = tiles + a.ne11*256 + (g.y/8)*1024 + lane;
+
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        FOR_UNROLL (int j = 0; j < 4; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        maximum[i] = -FLT_MAX/2;
+        sum[i] = 0;
+    }
+
+    // The final iteration drains the last value tile. All groups synchronize
+    // before reading the previous probabilities and after writing new scores.
+    bool pending = false;
+    for (uint b = 0; b <= blocks; ++b) {
+        char flags[4];
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            flags[i] = b < blocks ? blk[i*blocks + b] : 0;
+        }
+        const bool active = flags[0] | flags[1] | flags[2] | flags[3];
+        if (!active && !pending) {
+            continue;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto prob = scores[b%2];
+        if (producer && active) {
+            auto queries = tiles + a.ne11*512 + (g.y*a.ne01 + g.x*32)*128;
+            auto keys = tiles + (g.y/8)*a.ne11*128 + b*64*128;
+            clover_prefill_scores<stride>((device const half4 *) queries, (device const half4 *) keys,
+                                          (threadgroup float *) prob, sid, lane);
+        }
+        if (!producer && pending) {
+            auto prev = scores[(b-1)%2];
+            auto val = values + (b-1)*8*2048;
+            clover_prefill_values<stride>(acc, prev, scale, val, sg, row);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pending = active;
+        if (!active || producer) {
+            continue;
+        }
+
+        // A flag of 2 means the entire tile is visible. Specialize the
+        // common case so we can skip all four mask tests in the inner loop.
+        auto update = [&](bool masked) {
+            // Keep the same 64-key online softmax and reduction order as flash_attn_ext.
+            FOR_UNROLL (int i = 0; i < 4; ++i) {
+                threadgroup float2 * p = (threadgroup float2 *) prob[i] + sg*(stride/2) + lane;
+                // A masked 8-row tile can share a group with live tiles.
+                if (masked && flags[i] == 0) {
+                    *p = 0.0f;
+                    if (lane == 0) {
+                        scale[i][sg] = 1.0f;
+                    }
+                    continue;
+                }
+                float2 x = *p*a.scale;
+                if (masked && flags[i] == 1) {
+                    x += float2(((device const half2 *)(mask + (i*8 + sg)*a.nb31))[b*32 + lane]);
+                }
+                const float prev = maximum[i];
+                maximum[i] = simd_max(max(prev, max(x.x, x.y)));
+                const float f = exp(prev - maximum[i]);
+                const float2 y = exp(x - maximum[i]);
+                sum[i] = sum[i]*f + simd_sum(y.x + y.y);
+                *p = y;
+                if (lane == 0) {
+                    scale[i][sg] = f;
+                }
+            }
+        };
+        if ((flags[0] & flags[1] & flags[2] & flags[3]) == 2) {
+            update(false);
+        } else {
+            update(true);
+        }
+    }
+
+    if (!producer && lane == 0) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            scale[i][sg] = sum[i] == 0 ? 0.0f : 1.0f/sum[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (producer) {
+        return;
+    }
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        FOR_UNROLL (int j = 0; j < 4; ++j) {
+            acc[i][j].thread_elements()[0] *= scale[i][row];
+            acc[i][j].thread_elements()[1] *= scale[i][row];
+            simdgroup_store(acc[i][j], dst + i*8*16*256 + (sg + j*8)*8, 16*256);
+        }
+    }
+}
+#endif

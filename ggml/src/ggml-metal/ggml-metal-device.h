@@ -343,6 +343,7 @@ bool ggml_metal_is_clover_routes(const struct ggml_tensor * op);
 bool ggml_metal_is_expert_coreset(const struct ggml_tensor * op);
 
 bool ggml_metal_supports_wide_inputs(ggml_metal_device_t dev);
+bool ggml_metal_supports_ordered_qk(ggml_metal_device_t dev);
 int ggml_metal_clover_tail_slot(const struct ggml_tensor * op);
 bool ggml_metal_clover_packed_kv(ggml_metal_device_t dev);
 int ggml_metal_verify_rows(const struct ggml_tensor * op);
