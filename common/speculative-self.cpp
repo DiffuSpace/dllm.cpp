@@ -273,7 +273,9 @@ self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token 
         penalties->apply(adjusted.data(), row, width, preview);
         return static_cast<const float *>(adjusted.data());
     };
-    std::vector<uint8_t> state;
+    // Keep checkpoint creation outside the reported draft interval, including replay mode.
+    auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
+    auto state = checkpoint ? std::vector<uint8_t>{} : save(ctx);
     auto t = Clock::now();
     std::vector<llama_token> block(width, llama_vocab_mask(vocab));
     block[0] = pending;
@@ -293,10 +295,6 @@ self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token 
         draft_limit = nullptr;
     }
     auto * head = state_head.prefix > 0 ? &state_head : nullptr;
-    auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
-    if (!checkpoint) {
-        state = save(ctx);
-    }
     llama_set_n_expert_used(ctx, 0);
     llama_set_causal_attn(ctx, false);
     result.gpu_draft =
