@@ -589,7 +589,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv(ggml_metal_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op) {
+static ggml_metal_pipeline_with_params gated_delta_net_pipeline(ggml_metal_library_t lib, const ggml_tensor * op, bool fold) {
     char base[256];
     char name[256];
 
@@ -606,7 +606,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     GGML_ASSERT(op->ne[0] == ne20 * ne21);
     GGML_ASSERT(ne20 % 32 == 0);
 
-    snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+    snprintf(base, 256, "kernel_gated_delta_net_%s_%d%s", ggml_type_name(op->src[0]->type), nsg, fold ? "_fold" : "");
     snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d", base, ne20, ne30, K);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -623,8 +623,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     }
 
     res.nsg = nsg;
+    res.nr0 = fold ? 4 : 1;
 
     return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op) {
+    const auto * props = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+    const bool fold = props->device_id == GGML_METAL_DEVICE_M5_PRO && op->src[2]->ne[0] == 128 &&
+                      op->src[2]->ne[1] == 32 && op->src[2]->ne[2] >= 128 &&
+                      op->src[3]->ne[0] == 1 && op->src[5]->ne[1] == 17 &&
+                      op->src[0]->nb[2] % (4*sizeof(float)) == 0 && op->src[1]->nb[2] % (4*sizeof(float)) == 0;
+    if (fold) {
+        auto pipeline = gated_delta_net_pipeline(lib, op, true);
+        if (ggml_metal_pipeline_simd_width(pipeline) == 32 &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 128) {
+            return pipeline;
+        }
+    }
+    return gated_delta_net_pipeline(lib, op, false);
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {
@@ -702,7 +719,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
-    const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor;
+    const auto * props = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+    const bool has_tensor = props->has_tensor;
 
     const bool width16_shape = op->ne[1] == 16 && op->src[0]->ne[0] % 64 == 0;
     const bool width16_weights = tsrc0 == GGML_TYPE_Q4_0 || tsrc0 == GGML_TYPE_Q6_K ||
@@ -718,11 +736,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
+    // The pipelined Q4_0 kernel only handles complete 128 x 64 output tiles.
+    const bool prefill = has_tensor && props->device_id == GGML_METAL_DEVICE_M5_PRO &&
+                         tsrc0 == GGML_TYPE_Q4_0 && tsrc1 == GGML_TYPE_F32 && ggml_is_matrix(op) &&
+                         op->ne[1] >= 128 && op->ne[1] % 128 == 0 && op->ne[0] % 64 == 0 &&
+                         op->src[0]->ne[0] % 64 == 0 && ggml_is_contiguous(op->src[0]);
     const bool wide_q6 = narrow && tsrc0 == GGML_TYPE_Q6_K && op->ne[0] >= 65536;
     const int rows = narrow ? (wide_q6 ? 32 : 16) : NRA;
     const int tile_k = narrow ? (wide_q6 ? 64 : 32) : N_MM_NK_TOTAL;
     const int simds = narrow ? 1 : N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
-    const char * format = wide_q6 ? "kernel_width16_large_mm_%s_%s" :
+    const char * format = prefill ? "kernel_prefill_mm_%s_%s" :
+                          wide_q6 ? "kernel_width16_large_mm_%s_%s" :
                           narrow ? "kernel_width16_mm_%s_%s" : "kernel_mul_mm_%s_%s";
     snprintf(base, 256, format, ggml_type_name(tsrc0), ggml_type_name(tsrc1));
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -749,7 +773,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.nr1 = narrow ? 16 : NRB;
 
         const size_t smem_a = rows * tile_k * sizeof(ggml_fp16_t);
-        res.smem = smem_a;
+        res.smem = prefill ? 2 * 64 * 64 * sizeof(ggml_fp16_t) : smem_a;
     } else {
         res.nr0 = 64;
         res.nr1 = 32;
@@ -974,7 +998,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
-    snprintf(base, 256, "kernel_mul_mm_id_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    const char * layout = ggml_metal_repacked(op->src[0]) ? "clover" : ggml_type_name(tsrc0);
+    snprintf(base, 256, "kernel_mul_mm_id_%s_%s", layout, ggml_type_name(tsrc1));
     snprintf(name, 256, "%s_bci=%d", base, bc_inp);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -1143,7 +1168,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             }
     };
 
-    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    const char * layout = ggml_metal_repacked(op->src[0]) ? "clover" : ggml_type_name(tsrc0);
+    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", layout, ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

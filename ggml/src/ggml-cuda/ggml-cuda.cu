@@ -3583,8 +3583,12 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
             }
         }
 
-        if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
-            graph->node_props[i] = prop;
+        // Ignore padding between type and buffer, which can vary across graph rebuilds.
+        constexpr size_t offset = offsetof(ggml_cuda_graph::node_properties, node.buffer);
+        auto & prev = graph->node_props[i];
+        if (res || prev.node.type != prop.node.type ||
+            memcmp((const char *) &prev + offset, (const char *) &prop + offset, sizeof(prop) - offset) != 0) {
+            prev = prop;
             res = true;
         }
     }

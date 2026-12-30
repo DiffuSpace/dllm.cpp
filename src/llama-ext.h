@@ -8,11 +8,47 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <vector>
+
+// Activation is thread-local. Scope a session around rollback context creation
+// and around each request if inference runs on another thread.
+struct LLAMA_API llama_clover_session {
+    explicit llama_clover_session(const llama_model * model);
+    ~llama_clover_session();
+    llama_clover_session(const llama_clover_session &) = delete;
+    llama_clover_session & operator=(const llama_clover_session &) = delete;
+
+    // A failed in-place conversion invalidates the model. Skipping packing is safe.
+    bool prepare_experts(llama_context * ctx, bool & packed) const;
+    ggml_backend_reg_t reg = nullptr;
+};
+
+struct LLAMA_API llama_clover_request {
+    llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg, const llama_token * prompt, int count);
+    ~llama_clover_request();
+    llama_clover_request(const llama_clover_request &) = delete;
+    llama_clover_request & operator=(const llama_clover_request &) = delete;
+    const bool active;
+    bool seeded() const { return backend != nullptr; }
+
+private:
+    ggml_backend_t backend = nullptr;
+    bool (*seed)(ggml_backend_t, const int32_t *, int, int) = nullptr;
+};
 
 // A consumer that returns true has handled the entire logits tensor. Otherwise
 // decode makes the logits available through the usual host accessors.
 using llama_logits_consumer = std::function<bool(ggml_backend_t, const ggml_tensor *)>;
 LLAMA_API int llama_decode_with_logits(llama_context * ctx, llama_batch batch, const llama_logits_consumer & consume);
+
+// With prefix zero, only the first rows of the causal block are valid.
+// Discard the suffix or roll back before a full-width retry. Otherwise
+// speculate with a partial draft projection, then recompute all proposal
+// scores alongside the verifier. auxiliary receives normalized hidden rows
+// during draft, then full proposal logits during causal verification.
+LLAMA_API int llama_decode_clover_head(llama_context * ctx, llama_batch batch, int prefix, int rows,
+                                       const float * hidden, const llama_logits_consumer & consume,
+                                       const llama_logits_consumer & auxiliary);
 
 // Restore after exactly one noncausal masked preview on the indicated sequence.
 // An empty checkpoint requires the caller to save the ordinary sequence state.

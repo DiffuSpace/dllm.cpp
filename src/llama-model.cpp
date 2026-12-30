@@ -1557,7 +1557,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // For fully offloaded Clover, Metal requests residency when it maps the weights.
+    // Prefetching the whole GGUF first faults the same pages into the CPU mapping.
+    bool prefetch = true;
+    if (ml.use_mmap && !use_mlock && arch == LLM_ARCH_CLOVER_MOE && n_devices() == 1 && n_gpu_layers > n_layer) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev_output(), &props);
+        prefetch = !(props.type == GGML_BACKEND_DEVICE_TYPE_GPU && props.caps.buffer_from_host_ptr);
+    }
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers

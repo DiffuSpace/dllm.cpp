@@ -21,6 +21,7 @@ ggml_metal_op_t ggml_metal_op_init(
         int  debug_fusion);
 
 void ggml_metal_op_free(ggml_metal_op_t ctx);
+void ggml_metal_op_set_panels(ggml_metal_op_t ctx, uint32_t * panels, const struct ggml_tensor ** sparse_output, int * short_head);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
@@ -41,7 +42,7 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
 
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
-size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
+size_t ggml_metal_op_flash_attn_ext_extra_tmp(ggml_metal_device_t dev, const struct ggml_tensor * op);
 
 int ggml_metal_op_concat            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_repeat            (ggml_metal_op_t ctx, int idx);

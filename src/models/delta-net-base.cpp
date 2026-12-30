@@ -564,14 +564,32 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
 
-    // A single resident CUDA cell can receive the verifier snapshots in place.
+    // A single resident cell can receive verifier snapshots in place.
     auto backend = ggml_backend_sched_get_backend(sched, 0);
     auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     auto replay = reinterpret_cast<ggml_gated_delta_net_replay_t>(
             ggml_backend_reg_get_proc_address(reg, "ggml_gated_delta_net_replay"));
-    const bool direct = replay && mem_size == 1 && n_seq_tokens == K - 1 && g->ne[0] == 1 &&
+    using batch_replay_t = void (*)(ggml_backend_t, ggml_tensor * const *, size_t, int, int, int *);
+    auto batch = reinterpret_cast<batch_replay_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_gated_delta_net_replay_batch"));
+    auto bind = reinterpret_cast<llm_graph_input_rs::bind_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_gated_delta_net_bind_batch"));
+    const bool compact = batch && bind && K == 17 && cparams.causal_attn && S_v == 128 && H_v == 32 && n_seqs == 1 &&
+                         ssm_states_all->ne[1] == K + 1 && ssm_states_all->type == GGML_TYPE_F32 &&
+                         ggml_is_contiguous(ssm_states_all) && ggml_is_contiguous(g) && ggml_is_contiguous(b) &&
+                         q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+                         q->nb[0] == 4 && k->nb[0] == 4 && v->nb[0] == 4 && q->nb[1] % 16 == 0 && k->nb[1] % 16 == 0 &&
+                         q->nb[2] % 16 == 0 && k->nb[2] % 16 == 0;
+    const bool direct =
+            (replay || compact) && mem_size == 1 && n_seq_tokens == K - 1 && g->ne[0] == 1 &&
             ssm_states_all->buffer && ggml_backend_buffer_get_type(ssm_states_all->buffer) == ggml_backend_get_default_buffer_type(backend);
     auto * input = ggml_reshape_3d(ctx0, s, D, 1, n_seqs);
+    // A reshape carries its own flattened bank offset. Refresh it with the
+    // parent view when the next block starts at a different rollback slot.
+    if (!inp->state_views.empty() && inp->state_views.back() == s) {
+        GGML_ASSERT(input->view_src == ssm_states_all);
+        inp->state_views.push_back(input);
+    }
     auto * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, direct ? input : ggml_pad(ctx0, input, 0, K - 1, 0, 0));
     if (n_seq_tokens > 1) {
         cb(gdn_out, LLAMA_TENSOR_NAME_FGDN_CH, il);
@@ -593,9 +611,23 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         gdn_out->src[6] = ssm_states_all;
         if (S_v == 128 && ssm_states_all->ne[1] == K + 1) {
             gdn_out->op_params[0] = 1; // store compact updates in the extra bank row
-            inp->replay.emplace_back([backend, replay, ssm_states_all](int slot) {
-                replay(backend, ssm_states_all, slot);
-            });
+            if (compact) {
+                if (!inp->batch) {
+                    inp->batch = std::make_shared<llm_graph_input_rs::replay_batch>();
+                    inp->bind_batch = bind;
+                    inp->replay.emplace_back([backend, batch, state = inp->batch](int slot) {
+                        batch(backend, state->banks.data(), state->banks.size(), slot, state->saved, &state->origin);
+                    });
+                }
+                inp->batch->banks.push_back(ssm_states_all);
+                inp->batch_ops.push_back(gdn_out);
+            } else {
+                inp->replay.emplace_back([backend, replay, ssm_states_all, K](int slot) {
+                    if (slot < K - 1) {
+                        replay(backend, ssm_states_all, slot);
+                    }
+                });
+            }
         }
         ggml_backend_sched_set_tensor_backend(sched, gdn_out, backend);
         return output;

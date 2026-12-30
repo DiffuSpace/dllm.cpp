@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-impl.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -543,7 +544,7 @@ struct ggml_metal_device {
     ggml_metal_library_t library;
 
     struct ggml_metal_device_props props;
-    int weight_tile_layout;  // 0 unknown, 1 compatible, -1 unsupported
+    int weight_tile_layout;  // 0 unknown, -1 unsupported, bit 0 standard, bit 1 wide, bit 2 ordered QK
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
@@ -1182,16 +1183,42 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_CUSTOM:
+            if (ggml_metal_is_input_panels(op)) {
+                return dev->props.has_tensor &&
+                       ggml_metal_device_supports_kernel(dev, "clover_slab_inputs", 32);
+            }
             if (ggml_metal_is_router_shared_projections(op)) {
                 return dev->props.has_tensor && ggml_metal_device_supports_kernel(dev, "kernel_clover_multi_panel", 32);
+            }
+            if (ggml_metal_is_draft_layout(op)) {
+                if (op->src[5]) {
+                    return ggml_metal_device_supports_kernel(
+                            dev, op->src[1]->ne[0] == 128 ? "clover_mix_values" : "clover_draft_mix", 32);
+                }
+                return op->src[3] ? ggml_metal_device_supports_kernel(dev, "clover_conv_draft", 64)
+                                  : ggml_metal_device_supports_kernel(dev, "clover_draft_prepare", 32);
+            }
+            if (ggml_metal_is_clover_recurrent(op)) {
+                return has_simdgroup_reduction &&
+                       ggml_metal_device_supports_kernel(
+                               dev, op->src[3] ? "clover_recurrent_prepare" : "clover_recurrent_gate", 32);
+            }
+            if (ggml_metal_is_clover_routes(op)) {
+                return has_simdgroup_reduction && ggml_metal_device_supports_kernel(dev, "clover_routes", 256);
             }
             if (ggml_metal_is_expert_coreset(op)) {
                 return ggml_metal_device_supports_kernel(dev, "clover_coreset_shuffle", 256);
             }
+            if (ggml_metal_expert_width(op)) {
+                return has_simdgroup_reduction && ggml_metal_device_supports_kernel(dev, "clover_draft_slots", 128);
+            }
             if (ggml_metal_is_moe_sum(op)) {
                 return ggml_metal_device_supports_kernel(dev, "kernel_moe_sum", 128);
             }
-            return ggml_metal_is_ssm_conv_histories(op) || ggml_metal_is_ssm_conv_bidirectional(op);
+            if (ggml_metal_is_ssm_conv_histories(op)) {
+                return !op->src[3] || ggml_metal_device_supports_kernel(dev, "clover_conv_verify", 32);
+            }
+            return ggml_metal_is_ssm_conv_bidirectional(op);
 
         case GGML_OP_GET_ROWS_BACK:
             {
@@ -1413,6 +1440,8 @@ struct ggml_metal_buffer {
     size_t all_size;
 
     NSMutableDictionary * weight_tiles;
+    // Packed expert address -> scale table, or NSNull for inline scales.
+    NSMutableDictionary * clover_panels;
 
     // if false, the Metal buffer data is allocated in private GPU memory and is not shared with the host
     bool is_shared;
@@ -1699,6 +1728,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 }
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+    [buf->clover_panels release];
     [buf->weight_tiles release];
 
     ggml_metal_device_rsets_rm(buf->dev, buf->rset);
@@ -2051,11 +2081,21 @@ enum ggml_metal_weight_layout ggml_metal_weight_layout_for(const struct ggml_ten
         return GGML_METAL_WEIGHT_F16_PANEL;
     }
     if (weight->type == GGML_TYPE_Q6_K && k == 2048 && m == 248320) {
+        // The slab check also validates FP16 subnormals on this device.
+        if (ggml_metal_clover_active()) {
+            return GGML_METAL_WEIGHT_Q6_COMPACT;
+        }
         return GGML_METAL_WEIGHT_Q6_STRIPED;
     }
     if (weight->type == GGML_TYPE_Q4_0) {
+        if (ggml_metal_clover_active() && k == 512 && m == 2048 && strstr(weight->name, "ffn_down_shexp.")) {
+            return GGML_METAL_WEIGHT_Q4_LINEAR;
+        }
         if (k == 2048 && m == 8192) {
             return GGML_METAL_WEIGHT_Q4_GROUPED;
+        }
+        if (k == 4096 && m == 2048 && ggml_metal_clover_active()) {
+            return GGML_METAL_WEIGHT_Q4_OUT8;
         }
         if ((k == 2048 && m == 4096) || (k == 4096 && m == 2048)) {
             return GGML_METAL_WEIGHT_Q4_LINEAR;
@@ -2066,7 +2106,7 @@ enum ggml_metal_weight_layout ggml_metal_weight_layout_for(const struct ggml_ten
 
 static bool supports_weight_tile_layout(ggml_metal_device_t dev) {
     if (dev->weight_tile_layout == 0) {
-        const char *                           name = "kernel_check_weight_tile_layout";
+        const char *                           name = ggml_metal_clover_active() ? "clover_check_slab" : "kernel_check_weight_tile_layout";
         struct ggml_metal_pipeline_with_params pipeline =
             ggml_metal_library_compile_pipeline(dev->library, name, name, NULL);
         dev->weight_tile_layout = -1;
@@ -2088,12 +2128,15 @@ static bool supports_weight_tile_layout(ggml_metal_device_t dev) {
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status == MTLCommandBufferStatusCompleted && *(const uint32_t *) result.contents) {
-            dev->weight_tile_layout = 1;
+            dev->weight_tile_layout = *(const uint32_t *) result.contents;
         }
         [result release];
     }
     return dev->weight_tile_layout > 0;
 }
+
+bool ggml_metal_supports_wide_inputs(ggml_metal_device_t dev) { return dev->weight_tile_layout > 0 && (dev->weight_tile_layout & 2); }
+bool ggml_metal_supports_ordered_qk(ggml_metal_device_t dev)  { return dev->weight_tile_layout > 0 && (dev->weight_tile_layout & 4); }
 
 struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *    t,
                                                     enum ggml_metal_weight_layout layout,
@@ -2106,10 +2149,32 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
             ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return none;
     }
-    if (layout == GGML_METAL_WEIGHT_PLAIN || layout != ggml_metal_weight_layout_for(t)) {
+    const bool planes = layout == GGML_METAL_WEIGHT_SHARED_PLANES;
+    const bool shared = (layout == GGML_METAL_WEIGHT_Q4_LINEAR || planes) && t->type == GGML_TYPE_Q4_0 &&
+                        ggml_is_matrix(t) && ggml_is_contiguous(t) && t->ne[0] == 2048 && t->ne[1] == 512;
+    const bool router = layout == GGML_METAL_WEIGHT_ROUTER && t->type == GGML_TYPE_F32 && ggml_is_matrix(t) &&
+                        ggml_is_contiguous(t) && t->ne[0] == 2048 && (t->ne[1] == 256 || t->ne[1] == 1);
+    const bool kv = layout == GGML_METAL_WEIGHT_KV && t->type == GGML_TYPE_Q4_0 && ggml_is_matrix(t) &&
+                    ggml_is_contiguous(t) && t->ne[0] == 2048 && t->ne[1] == 512;
+    if (layout == GGML_METAL_WEIGHT_PLAIN || (!kv && !router && !shared && layout != ggml_metal_weight_layout_for(t))) {
         return none;
     }
     const char * name  = layout == GGML_METAL_WEIGHT_Q6_STRIPED ? "kernel_pack_q6_striped" : "kernel_pack_q4_rows";
+    if (planes) {
+        name = "clover_pack_planes";
+    }
+    if (layout == GGML_METAL_WEIGHT_Q4_OUT8) {
+        name = "clover_pack_out8";
+    }
+    if (layout == GGML_METAL_WEIGHT_Q6_COMPACT) {
+        name = "clover_pack_q6_compact";
+    }
+    if (router) {
+        name = "clover_pack_router";
+    }
+    if (kv) {
+        name = "clover_pack_kv";
+    }
     const bool   panel = layout == GGML_METAL_WEIGHT_F16_PANEL;
     if (panel) {
         name = t->type == GGML_TYPE_Q4_0 ? "panel_from_q4" :
@@ -2127,14 +2192,14 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
         }
         // Format and dimensions distinguish tensors that share the same storage offset.
         const uint64_t identity[] = { (uintptr_t) t->data, (uint64_t) t->ne[0], (uint64_t) t->ne[1], (uint64_t) t->type,
-                                      (uint64_t) layout };
+                                      (uint64_t) layout, (uint64_t) t->ne[2] };
         NSData *       key        = [NSData dataWithBytes:identity length:sizeof(identity)];
         id<MTLBuffer>  result     = buf->weight_tiles[key];
         if (!result && prepare) {
             if (!buf->weight_tiles) {
                 buf->weight_tiles = [NSMutableDictionary new];
             }
-            const size_t  bytes  = panel ? t->ne[0] * ((t->ne[1] + 15) / 16 * 16) * sizeof(uint16_t) : ggml_nbytes(t);
+            const size_t  bytes  = (panel || router || kv) ? t->ne[0] * ((t->ne[1] + 15) / 16 * 16) * sizeof(uint16_t) : ggml_nbytes(t);
             id<MTLDevice> device = ggml_metal_device_get_obj(buf->dev);
             if (bytes > device.maxBufferLength ||
                 bytes + device.currentAllocatedSize > device.recommendedMaxWorkingSetSize) {
@@ -2160,7 +2225,9 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
             ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { result, 0 }, 1);
             ggml_metal_encoder_set_bytes(enc, dims, sizeof(dims), 2);
             const size_t tiles = (t->ne[0] / 32) * (t->ne[1] / 16);
-            if (panel) {
+            if (router || kv) {
+                ggml_metal_encoder_dispatch_threadgroups(enc, bytes / 1024, 1, 1, 32, 1, 1);
+            } else if (panel) {
                 const size_t chunks = bytes / sizeof(uint16_t) / 16;
                 ggml_metal_encoder_dispatch_threadgroups(enc, (chunks + 255) / 256, 1, 1, 256, 1, 1);
             } else {
@@ -2178,5 +2245,170 @@ struct ggml_metal_buffer_id ggml_metal_weight_tiles(const struct ggml_tensor *  
             [result release];
         }
         return (struct ggml_metal_buffer_id) { [[result retain] autorelease], 0 };
+    }
+}
+
+// The layout belongs to the buffer, independently of the current inference thread.
+// No operation may use a layout different from the one recorded on its buffer.
+bool ggml_metal_repacked(const struct ggml_tensor * t) {
+    if (!t || !t->buffer || !ggml_backend_buffer_is_metal(t->buffer))
+        return false;
+    ggml_metal_buffer_t buf = t->buffer->context;
+    return buf->clover_panels && buf->clover_panels[[NSValue valueWithPointer:t->data]] != nil;
+}
+
+struct ggml_metal_buffer_id ggml_metal_scale_table(const struct ggml_tensor * t) {
+    ggml_metal_buffer_t buf = t->buffer->context;
+    id value = buf->clover_panels[[NSValue valueWithPointer:t->data]];
+    return (struct ggml_metal_buffer_id){value == [NSNull null] ? nil : value, 0};
+}
+
+// The caller supplies (down, gate, up) for each layer. Only modify
+// unique, device-owned tensors, and validate the whole set before packing.
+static ggml_metal_device_t clover_expert_device(const struct ggml_tensor * const * weights, int n) {
+    if (n != 120)
+        return NULL;
+    ggml_metal_device_t dev = NULL;
+    NSMutableSet * seen = [NSMutableSet set];
+    for (int i = 0; i < n; ++i) {
+        const struct ggml_tensor * t = weights[i];
+        const bool down = i % 3 == 0;
+        if (!t || !t->buffer || t->view_src || !ggml_backend_buffer_is_metal(t->buffer) ||
+            ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            t->type != GGML_TYPE_Q4_0 || !ggml_is_contiguous(t) || t->ne[2] != 256 || t->ne[3] != 1 ||
+            t->ne[0] != (down ? 512 : 2048) || t->ne[1] != (down ? 2048 : 512))
+            return NULL;
+        ggml_metal_buffer_t buf = t->buffer->context;
+        // In particular, never write to an mmap or user-provided buffer.
+        if (!buf->owned || (dev && buf->dev != dev) || ggml_metal_repacked(t))
+            return NULL;
+        dev = buf->dev;
+        [seen addObject:[NSValue valueWithPointer:t->data]];
+    }
+    if (seen.count != (NSUInteger)n || !dev->props.has_tensor || dev->props.device_id != GGML_METAL_DEVICE_M5_PRO)
+        return NULL;
+    return dev;
+}
+
+// Keep a scale table only where all experts fit in a ten-bit index.
+static bool clover_index_scales(ggml_metal_device_t dev, const struct ggml_tensor * const * weights, int n,
+                                id<MTLBuffer> ranks, size_t stride, id<MTLBuffer> * tables) {
+    const size_t table_bytes = 256 * sizeof(clover_scale_table);
+    struct ggml_metal_pipeline_with_params index = ggml_metal_library_compile_pipeline(
+            dev->library, "clover_index_scales", "clover_index_scales", NULL);
+    if (!index.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(index) < 512)
+        return false;
+    id<MTLBuffer> sizes = [[dev->mtl_device newBufferWithLength:n * 256 * sizeof(uint32_t)
+                                                        options:MTLResourceStorageModeShared] autorelease];
+    if (!sizes)
+        return false;
+    if (dev->mtl_device.currentAllocatedSize + n * table_bytes > dev->mtl_device.recommendedMaxWorkingSetSize)
+        return false;
+    for (int i = 0; i < n; ++i) {
+        tables[i] = [[dev->mtl_device newBufferWithLength:table_bytes
+                                                 options:MTLResourceStorageModePrivate] autorelease];
+        if (!tables[i]) {
+            return false;
+        }
+    }
+    id<MTLCommandBuffer> prep = [dev->mtl_queue commandBuffer];
+    ggml_metal_encoder_t scan = ggml_metal_encoder_init(prep, true);
+    ggml_metal_encoder_set_pipeline(scan, index);
+    for (int i = 0; i < n; ++i) {
+        const struct ggml_tensor * t = weights[i];
+        ggml_metal_encoder_set_buffer(scan, ggml_metal_buffer_get_id(t->buffer->context, t), 0);
+        ggml_metal_encoder_set_buffer(scan, (struct ggml_metal_buffer_id){ranks, i * stride}, 1);
+        ggml_metal_encoder_set_buffer(scan, (struct ggml_metal_buffer_id){tables[i], 0}, 2);
+        ggml_metal_encoder_set_buffer(scan,
+                                      (struct ggml_metal_buffer_id){sizes, i * 256 * sizeof(uint32_t)}, 3);
+        ggml_metal_encoder_dispatch_threadgroups(scan, 256, 1, 1, 512, 1, 1);
+    }
+    ggml_metal_encoder_end_encoding(scan);
+    ggml_metal_encoder_free(scan);
+    [prep commit];
+    [prep waitUntilCompleted];
+    if (prep.status != MTLCommandBufferStatusCompleted)
+        return false;
+    for (int i = 0; i < n; ++i) {
+        uint32_t peak = 0;
+        for (int e = 0; e < 256; ++e) {
+            const uint32_t count = ((uint32_t *)sizes.contents)[i * 256 + e];
+            if (count > peak)
+                peak = count;
+        }
+        if (peak > CLOVER_MAX_SCALES)
+            tables[i] = nil;
+        if (!peak)
+            return false;
+    }
+    // Select gate and up together because they share a dispatch.
+    for (int i = 0; i < n; i += 3) {
+        if (!tables[i + 1] || !tables[i + 2])
+            tables[i + 1] = tables[i + 2] = nil;
+    }
+    return true;
+}
+
+bool ggml_metal_prepare_experts(const struct ggml_tensor * const * weights, int n, bool * packed) {
+    *packed = false;
+    @autoreleasepool {
+        ggml_metal_device_t dev = clover_expert_device(weights, n);
+        if (!dev) {
+            return true;
+        }
+        // Validate every required kernel before modifying any model weights.
+        const char * down[] = { "clover_pack_panel_down", "clover_pack_indexed_down" };
+        const char * gate[] = { "clover_pack_panel_gate", "clover_pack_indexed_gate" };
+        for (int i = 0; i < 2; ++i) {
+            if (!ggml_metal_device_supports_kernel(dev, down[i], CLOVER_TILE_BLOCKS) ||
+                !ggml_metal_device_supports_kernel(dev, gate[i], 4 * CLOVER_TILE_BLOCKS)) {
+                return true;
+            }
+        }
+
+        id<MTLBuffer> tables[120] = {nil};
+        const size_t stride = 256 * sizeof(clover_scale_ranks);
+        id<MTLBuffer> ranks = [[dev->mtl_device newBufferWithLength:n * stride
+                                                          options:MTLResourceStorageModePrivate] autorelease];
+        if (!ranks || !clover_index_scales(dev, weights, n, ranks, stride, tables)) {
+            return true;
+        }
+        id<MTLCommandBuffer> cmd = [dev->mtl_queue commandBuffer];
+        ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd, true);
+        for (int i = 0; i < n; ++i) {
+            const struct ggml_tensor * t = weights[i];
+            ggml_metal_buffer_t buf = t->buffer->context;
+            const int steps = t->ne[0] / 512;
+            const bool indexed = tables[i] != nil;
+            const char * name = steps == 1 ? down[indexed] : gate[indexed];
+            ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline(dev->library, name));
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_buffer_get_id(buf, t), 0);
+            if (indexed) {
+                ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id){ranks, i * stride}, 1);
+                ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id){tables[i], 0}, 2);
+            }
+            const int panels = (t->ne[1] / 8) * t->ne[2];
+            ggml_metal_encoder_dispatch_threadgroups(enc, panels, 1, 1, CLOVER_TILE_BLOCKS * steps, 1, 1);
+        }
+        ggml_metal_encoder_end_encoding(enc);
+        ggml_metal_encoder_free(enc);
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        // After submission the original layout may already be partially overwritten.
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            GGML_LOG_ERROR("%s: in-place expert packing failed: %s\n", __func__,
+                           cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal command did not complete");
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            const struct ggml_tensor * t = weights[i];
+            ggml_metal_buffer_t buf = t->buffer->context;
+            if (!buf->clover_panels) {
+                buf->clover_panels = [NSMutableDictionary new];
+            }
+            buf->clover_panels[[NSValue valueWithPointer:t->data]] = (id)tables[i] ?: [NSNull null];
+        }
+        *packed = true;
+        return true;
     }
 }

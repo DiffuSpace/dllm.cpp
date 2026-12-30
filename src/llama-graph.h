@@ -247,6 +247,17 @@ public:
 
 class llm_graph_input_rs : public llm_graph_input_i {
 public:
+    std::vector<ggml_tensor *> state_views;
+    // Rollback may outlive the graph. Keep persistent banks and slot indices
+    // in the callback, and leave graph nodes on the input object.
+    struct replay_batch {
+        std::vector<ggml_tensor *> banks;
+        int saved, origin;
+    };
+    std::shared_ptr<replay_batch> batch;
+    std::vector<ggml_tensor *> batch_ops;
+    using bind_t = void (*)(ggml_tensor * const *, size_t, int *, int *);
+    bind_t bind_batch = nullptr;
     std::vector<std::function<void(int)>> replay; // materialize a rollback slot for each compact layer
 
     llm_graph_input_rs(const llama_memory_recurrent_context * mctx) : mctx(mctx) {}
@@ -695,6 +706,7 @@ struct llm_graph_params {
         return
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.causal_attn == other.cparams.causal_attn &&
+            cparams.clover_head_prefix == other.cparams.clover_head_prefix &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
             arch  == other.arch  &&
             gtype == other.gtype &&
@@ -748,6 +760,10 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_preview = nullptr;
+    // Graph-local route count and valid rows for expert dispatch.
+    int clover_verify_args[2] = {6, 16};
+    void set_clover_verify_rows(int rows);
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm

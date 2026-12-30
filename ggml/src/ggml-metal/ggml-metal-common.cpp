@@ -4,7 +4,23 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <vector>
+
+bool ggml_metal_is_gate_up(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * glu) {
+    if (gate->op != GGML_OP_MUL_MAT_ID || up->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU ||
+        glu->src[0] != gate || glu->src[1] != up || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1]) {
+        return false;
+    }
+
+    const auto * x = gate->src[1];
+    const auto * w = gate->src[0];
+    return up->src[1] == x && up->src[2] == gate->src[2] && x->ne[1] == 1 && x->type == GGML_TYPE_F32 &&
+           w->ne[0] == 2048 && w->ne[1] == 512 && w->ne[2] == 256 && gate->ne[1] == 8 && gate->ne[2] >= 128 &&
+           w->type == GGML_TYPE_Q4_0 && up->src[0]->type == w->type && ggml_are_same_shape(w, up->src[0]) &&
+           ggml_is_contiguous(w) && ggml_is_contiguous(up->src[0]) && ggml_is_contiguous(x) && ggml_is_contiguous(glu);
+}
 
 // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
 // the type indicates whether it is a source range (i.e. ops read data from it) or a destination range (i.e. ops write data to it)
@@ -122,7 +138,7 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
     return ggml_mem_ranges_add_dst(mrs, tensor);
 }
 
-static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
+static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr, bool half_open = false) {
     for (size_t i = 0; i < mrs->ranges.size(); i++) {
         const auto & cmp = mrs->ranges[i];
 
@@ -136,7 +152,7 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        if (mr.p0 < cmp.p1 && (mr.p1 > cmp.p0 || (!half_open && mr.p1 == cmp.p0))) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,
@@ -153,36 +169,44 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
     return true;
 }
 
-static bool ggml_mem_ranges_check_src(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+static bool ggml_mem_ranges_check_src(ggml_mem_ranges_t mrs, const ggml_tensor * tensor, bool half_open = false) {
     GGML_ASSERT(tensor);
 
     ggml_mem_range mr = ggml_mem_range_from_tensor_src(tensor);
 
-    const bool res = ggml_mem_ranges_check(mrs, mr);
+    const bool res = ggml_mem_ranges_check(mrs, mr, half_open);
 
     return res;
 }
 
-static bool ggml_mem_ranges_check_dst(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+static bool ggml_mem_ranges_check_dst(ggml_mem_ranges_t mrs, const ggml_tensor * tensor, bool half_open = false) {
     GGML_ASSERT(tensor);
 
     ggml_mem_range mr = ggml_mem_range_from_tensor_dst(tensor);
 
-    const bool res = ggml_mem_ranges_check(mrs, mr);
+    const bool res = ggml_mem_ranges_check(mrs, mr, half_open);
 
     return res;
 }
 
 bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+    // Clover expert kernels access only the declared allocation. Two
+    // adjacent allocations share no bytes. Keep all real hazards and
+    // the default backend checks for the rest of the graph.
+    const bool half_open = ggml_metal_clover_active() &&
+                           (ggml_metal_expert_width(tensor) == 1 || ggml_metal_expert_width(tensor) == 6 ||
+                            (tensor->op == GGML_OP_GLU && tensor->src[0]->view_src &&
+                             ggml_metal_is_router_shared_projections(tensor->src[0]->view_src)));
+
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (tensor->src[i]) {
-            if (!ggml_mem_ranges_check_src(mrs, tensor->src[i])) {
+            if (!ggml_mem_ranges_check_src(mrs, tensor->src[i], half_open)) {
                 return false;
             }
         }
     }
 
-    return ggml_mem_ranges_check_dst(mrs, tensor);
+    return ggml_mem_ranges_check_dst(mrs, tensor, half_open);
 }
 
 struct node_info {
@@ -209,6 +233,9 @@ struct node_info {
 };
 
 static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
+    // In the single-block verifier, the input pack and route table only
+    // read their declared sources and write their own output. Let the
+    // existing range checks schedule them alongside the shared expert.
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -337,7 +364,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
                 const auto & node1 = nodes[i1];
 
                 // disallow reordering of certain ops
-                if (!h_safe(node1.op())) {
+                const bool verify_prep = ggml_metal_clover_active() && node1.op() == GGML_OP_CUSTOM && !node1.node->src[2] &&
+                                         ggml_metal_expert_width(node1.node) == 6;
+                if (!h_safe(node1.op()) && !verify_prep) {
                     break;
                 }
 
@@ -403,6 +432,43 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
     std::vector<node_info> nodes;
     nodes.reserve(gf->n_nodes);
 
+    // Match one masked Clover block before the allocator assigns scratch
+    // space. The input pack reads the normalized activation. The slot
+    // table reads the router result. Neither needs the shared expert.
+    if (ggml_metal_clover_active()) {
+        for (int i = 0; i + 14 < n; ++i) {
+            auto ** p = gf->nodes + i;
+            if (!ggml_metal_is_router_shared_projections(p[0]) || ggml_metal_expert_width(p[14]) != 1) {
+                continue;
+            }
+            const ggml_op pattern[] = {
+                    GGML_OP_CUSTOM,  GGML_OP_VIEW,    GGML_OP_CUSTOM, GGML_OP_VIEW,   GGML_OP_VIEW,
+                    GGML_OP_GLU,     GGML_OP_MUL_MAT, GGML_OP_VIEW,   GGML_OP_UNARY,  GGML_OP_MUL,
+                    GGML_OP_RESHAPE, GGML_OP_CUSTOM,  GGML_OP_VIEW,   GGML_OP_CUSTOM, GGML_OP_CUSTOM,
+            };
+            bool match = true;
+            for (int k = 1; k <= 14; ++k) {
+                if (p[k]->op != pattern[k] || p[k]->buffer || p[k]->data) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match || p[2]->type != GGML_TYPE_F32 || p[2]->ne[0] != 8 || p[2]->ne[1] != 16 || p[2]->ne[2] != 2 ||
+                p[2]->src[0] != p[1] || p[1]->view_src != p[0] || p[3]->view_src != p[2] || p[4]->view_src != p[0] ||
+                p[5]->src[0] != p[4] || p[6]->src[1] != p[5] || p[7]->view_src != p[0] || p[8]->src[0] != p[7] ||
+                p[9]->src[0] != p[6] || p[9]->src[1] != p[8] || p[10]->src[0] != p[0]->src[0] ||
+                p[11]->src[0] != p[10] || p[12]->view_src != p[2] || p[13]->src[0] != p[12] || p[14]->src[1] != p[11] ||
+                p[14]->src[2] != p[13] || ggml_metal_expert_width(p[11]) != 1 || ggml_metal_expert_width(p[13]) != 1 ||
+                p[11]->src[1] || p[13]->src[1]) {
+                continue;
+            }
+            // Keep the down projection, scalar gate and multiply together.
+            std::rotate(p + 4, p + 10, p + 12);
+            std::rotate(p + 8, p + 12, p + 14);
+            i += 13;
+        }
+    }
+
     // fuse nodes:
     // we don't want to make reorders that break fusing, so we first pack all fusable tensors
     //   and perform the reorder over the fused nodes. after the reorder is done, we unfuse
@@ -411,6 +477,18 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             /*.node =*/ gf->nodes[i],
             /*.fused =*/ {},
         };
+
+        if (node.op() == GGML_OP_MUL_MAT_ID && i + 2 < n) {
+            const ggml_op pattern[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+            const int indices[] = { i, i + 1, i + 2 };
+            if (ggml_metal_is_gate_up(node.node, gf->nodes[i + 1], gf->nodes[i + 2]) &&
+                ggml_can_fuse_subgraph_ext(gf, indices, 3, pattern, indices + 2, 1)) {
+                node.add_fused(gf->nodes[++i]);
+                node.add_fused(gf->nodes[++i]);
+                nodes.push_back(std::move(node));
+                continue;
+            }
+        }
 
         if (node.op() == GGML_OP_PAD && i + 4 < n) {
             const ggml_op pattern[] = { GGML_OP_PAD, GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW,
@@ -436,6 +514,15 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             if (ggml_can_fuse_subgraph_ext(gf, indices, 3, ops, indices + 2, 1)) {
                 node.add_fused(gf->nodes[++i]);
                 node.add_fused(gf->nodes[++i]);
+                // Keep the next layer's normalization beside the expert sum.
+                // The unnormalized residual remains live across attention.
+                const ggml_op pair[] = {GGML_OP_RMS_NORM, GGML_OP_MUL};
+                if ((ggml_metal_clover_active() || node.dst()->ne[1] >= 128) && i + 2 < n && gf->nodes[i + 1]->src[0] == node.dst() &&
+                    gf->nodes[i + 2]->src[0] == gf->nodes[i + 1] && ggml_can_fuse(gf, i + 1, pair, 2)) {
+                    node.other_output = node.dst();
+                    node.add_fused(gf->nodes[++i]);
+                    node.add_fused(gf->nodes[++i]);
+                }
                 nodes.push_back(std::move(node));
                 continue;
             }

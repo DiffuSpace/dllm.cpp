@@ -1,6 +1,99 @@
 #include "models.h"
+#include "llama-ext.h"
+#include "llama-context.h"
 #include "llama-memory-recurrent.h"
+#include "llama-kv-cache.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include "llama-model-loader.h"
+
+using clover_prepare_t = bool (*)(ggml_backend_dev_t);
+
+static ggml_backend_reg_t prepare_clover(const llama_model & model) {
+    if (model.arch != LLM_ARCH_CLOVER_MOE || model.layers.size() != 40 || model.hparams.n_expert_used != 8 ||
+        model.output_s || !model.output || model.output->ne[0] != 2048 ||
+        model.output->ne[1] != 248320 || !model.output->buffer) {
+        return nullptr;
+    }
+    const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model.output->buffer));
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto prepare = reg ? reinterpret_cast<clover_prepare_t>(ggml_backend_reg_get_proc_address(reg, "clover_prepare")) : nullptr;
+    if (!prepare) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < model.layers.size(); ++i) {
+        const auto & layer = model.layers[i];
+        if (model.dev_layer(int(i)) != dev || layer.ffn_gate_up_exps || layer.ffn_gate_exps_s ||
+            layer.ffn_up_exps_s || layer.ffn_down_exps_s) {
+            return nullptr;
+        }
+        for (const auto * w : {layer.ffn_down_exps, layer.ffn_gate_exps, layer.ffn_up_exps}) {
+            const bool down = w == layer.ffn_down_exps;
+            if (!w || !w->buffer || w->type != GGML_TYPE_Q4_0 || w->view_src || !ggml_is_contiguous(w) ||
+                w->ne[0] != (down ? 512 : 2048) || w->ne[1] != (down ? 2048 : 512) || w->ne[2] != 256 ||
+                w->ne[3] != 1 || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) != dev) {
+                return nullptr;
+            }
+        }
+    }
+    return prepare(dev) ? reg : nullptr;
+}
+
+llama_clover_session::llama_clover_session(const llama_model * model) : reg(model ? prepare_clover(*model) : nullptr) {}
+
+llama_clover_session::~llama_clover_session() {
+    if (reg) {
+        auto prepare = reinterpret_cast<clover_prepare_t>(ggml_backend_reg_get_proc_address(reg, "clover_prepare"));
+        prepare(nullptr);
+    }
+}
+
+// The model owns these writable Metal buffers. Both prefill and decode
+// can read the same packed panels until the model is freed.
+bool llama_clover_session::prepare_experts(llama_context * ctx, bool & packed) const {
+    packed = false;
+    if (!reg || !ctx || !ctx->get_cparams().flash_attn) {
+        return true;
+    }
+    using pack_t = bool (*)(const ggml_tensor * const *, int, bool *);
+    auto pack = reinterpret_cast<pack_t>(ggml_backend_reg_get_proc_address(reg, "clover_prepare_experts"));
+    if (!pack) {
+        return true;
+    }
+    std::vector<const ggml_tensor *> weights;
+    for (const auto & layer : ctx->get_model().layers) {
+        weights.insert(weights.end(), {layer.ffn_down_exps, layer.ffn_gate_exps, layer.ffn_up_exps});
+    }
+    llama_synchronize(ctx);
+    return pack(weights.data(), int(weights.size()), &packed);
+}
+
+llama_clover_request::llama_clover_request(llama_context * ctx, ggml_backend_reg_t reg, const llama_token * prompt, int count) :
+        active(reg && ctx->get_cparams().flash_attn) {
+    if (!active || ctx->get_model().output->type != GGML_TYPE_Q6_K) {
+        return;
+    }
+    // The vocabulary shortlist belongs to this request alone.
+    const auto sched = ctx->get_sched();
+    seed = reinterpret_cast<decltype(seed)>(ggml_backend_reg_get_proc_address(reg, "clover_seed_panels"));
+    if (seed && sched) {
+        constexpr int coverage = 3;
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            const auto b = ggml_backend_sched_get_backend(sched, i);
+            if (seed(b, prompt, count, coverage)) {
+                backend = b;
+                break;
+            }
+        }
+    }
+}
+
+llama_clover_request::~llama_clover_request() {
+    if (backend) {
+        seed(backend, nullptr, 0, 0);
+    }
+}
 
 static ggml_tensor * projection_slice(ggml_context * ctx, ggml_tensor * projection, int64_t rows, int64_t & offset) {
     auto * view = ggml_view_2d(ctx, projection, rows, projection->ne[1], projection->nb[1], offset * projection->nb[0]);
@@ -329,6 +422,66 @@ std::unique_ptr<llm_graph_context> llama_model_clover_moe::build_arch_graph(cons
     return std::make_unique<graph>(*this, params);
 }
 
+int llama_decode_clover_head(llama_context * ctx, llama_batch batch, int prefix, int rows, const float * hidden,
+                             const llama_logits_consumer & consume, const llama_logits_consumer & auxiliary) {
+    auto & cp = ctx->cparams;
+    const auto & m = ctx->get_model();
+    const bool block = m.arch == LLM_ARCH_CLOVER_MOE && m.masked_draft_reads_recurrent_state_only() &&
+                       batch.n_tokens == 16 && batch.pos && batch.token && batch.pos[0] > 0 &&
+                       cp.flash_attn && cp.n_rs_seq == 16 && cp.n_seq_max == 1 && cp.n_ubatch >= 16 &&
+                       rows >= 1 && rows <= 16 && consume && (!cp.causal_attn || cp.n_expert_used == 6);
+    if (!prefix) {
+        if (!block || !cp.causal_attn) {
+            return ctx->decode_with_logits(batch, consume);
+        }
+    } else if (!block || !m.output || m.output->type != GGML_TYPE_Q6_K || m.output->ne[0] != 2048 ||
+               m.output->ne[1] != 248320 || m.output_s || !ctx->loras->empty() || !auxiliary ||
+               cp.causal_attn != (hidden != nullptr) || prefix < 256 || prefix > 245760 || prefix % 256 != 0) {
+        return -1;
+    }
+    struct reset_head {
+        llama_cparams & params;
+        ~reset_head() {
+            params.clover_head_prefix = 0;
+            params.clover_head_hidden = nullptr;
+            params.clover_verify_rows = 16;
+        }
+    } reset{cp};
+    cp.clover_head_prefix = prefix;
+    cp.clover_head_hidden = hidden;
+    cp.clover_verify_rows = rows;
+    return ctx->decode_with_logits(batch, consume, auxiliary);
+}
+
+// The same graph may serve a short first attempt and a full retry.
+// Update both the routed expert dispatch and the recurrent/attention hints.
+void llm_graph_result::set_clover_verify_rows(int rows) {
+    clover_verify_args[1] = rows;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        auto * node = ggml_graph_node(gf, i);
+        if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_GATED_DELTA_NET) {
+            node->op_params[4] = GGML_HINT_PREFIX_16;
+            node->op_params[5] = rows;
+        }
+    }
+}
+
+struct clover_head_input final : llm_graph_input_i {
+    ggml_tensor * rows;
+    const float * data;
+
+    void set_input(const llama_ubatch *) override {
+        GGML_ASSERT(data);
+        ggml_backend_tensor_set(rows, data, 0, ggml_nbytes(rows));
+        data = nullptr;
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        data = params.cparams.clover_head_hidden;
+        return data != nullptr;
+    }
+};
+
 llama_model_clover_moe::graph::graph(const llama_model_clover_moe & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -361,6 +514,10 @@ llama_model_clover_moe::graph::graph(const llama_model_clover_moe & model, const
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+            if (!cur) {
+                inpL = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+                break;
+            }
         }
 
         if (il == n_layer - 1 && inp_out_ids) {
@@ -389,13 +546,34 @@ llama_model_clover_moe::graph::graph(const llama_model_clover_moe & model, const
     }
     cur = inpL;
 
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
-
+    cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
-
+    if (cparams.clover_head_prefix && cparams.causal_attn) {
+        auto input = std::make_unique<clover_head_input>();
+        input->rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 2048, 16);
+        input->data = cparams.clover_head_hidden;
+        ggml_set_input(input->rows);
+        auto * all = ggml_mul_mat(ctx0, model.output, ggml_concat(ctx0, cur, input->rows, 1));
+        ggml_mul_mat_set_hint(all, GGML_HINT_PAIRED_16);
+        all->op_params[2] = cparams.clover_head_prefix;
+        res->add_input(std::move(input));
+        ggml_set_output(all);
+        cur = ggml_view_2d(ctx0, all, all->ne[0], 16, all->nb[1], 0);
+        res->t_preview = ggml_view_2d(ctx0, all, all->ne[0], 16, all->nb[1], 16 * all->nb[1]);
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+        if (cparams.clover_head_prefix) {
+            res->t_preview = res->t_embd;
+            ggml_mul_mat_set_hint(cur, GGML_HINT_TENTATIVE_16);
+            cur->op_params[2] = cparams.clover_head_prefix;
+        }
+    }
+    if (cparams.clover_head_prefix) {
+        ggml_set_output(res->t_preview);
+        ggml_build_forward_expand(gf, res->t_preview);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
     ggml_build_forward_expand(gf, cur);
@@ -426,6 +604,24 @@ ggml_tensor * llama_model_clover_moe::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, ggml_silu(ctx0, gate));
 }
 
+// Each projection occupies a contiguous [channels, 16] region. Views are
+// intentionally separate so downstream kernels keep their native strides.
+static ggml_tensor * input_panels(ggml_context * ctx, ggml_backend_dev_t dev, ggml_tensor * x, ggml_tensor * w,
+                                  ggml_tensor * aux, ggml_tensor * small0, ggml_tensor * small1) {
+    if (!dev || x->ne[1] != 16) {
+        return nullptr;
+    }
+    using fn = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+                                 ggml_tensor *);
+    auto make = reinterpret_cast<fn>(
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "clover_input_panels"));
+    return make ? make(ctx, x, w, aux, small0, small1) : nullptr;
+}
+
+static ggml_tensor * input_panel_view(ggml_context * ctx, ggml_tensor * panels, int rows, int offset) {
+    return ggml_view_2d(ctx, panels, rows, 16, rows * sizeof(float), offset * 16 * sizeof(float));
+}
+
 ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * cur,
@@ -436,7 +632,15 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
 
     const auto & layer = model.layers[il];
     ggml_tensor * Qcur_full, * Kcur, * Vcur;
-    if (model.packed[il].attention && loras->empty() && !layer.wq_s && !layer.wk_s && !layer.wv_s) {
+    auto * panels = !model.packed[il].attention && loras->empty() && !layer.wq_s && !layer.wk_s && !layer.wv_s &&
+                                    ubatch.n_seqs == 1 && layer.wv
+                            ? input_panels(ctx0, model.dev_layer(il), cur, layer.wq, layer.wk, layer.wv, nullptr)
+                            : nullptr;
+    if (panels) {
+        Qcur_full = input_panel_view(ctx0, panels, 8192, 0);
+        Kcur = input_panel_view(ctx0, panels, 512, 8192);
+        Vcur = input_panel_view(ctx0, panels, 512, 8704);
+    } else if (model.packed[il].attention && loras->empty() && !layer.wq_s && !layer.wk_s && !layer.wv_s) {
         auto * projection = build_lora_mm(model.packed[il].attention, cur);
         int64_t offset = 0;
         Qcur_full = projection_slice(ctx0, projection, layer.wq->ne[1], offset);
@@ -490,6 +694,13 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
+    // Intermediate prefill batches only need the final layer's cache writes.
+    if (il == n_layer - 1 && n_outputs == 0 && cparams.causal_attn && !inp->self_k_rot && !inp->self_v_rot) {
+        ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
+        return nullptr;
+    }
+
     cur = build_attn(inp,
             nullptr, nullptr, nullptr,
             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
@@ -527,7 +738,22 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
 
     const auto & layer = model.layers[il];
     ggml_tensor * qkv_mixed, * z, * beta, * alpha;
-    if (model.packed[il].recurrent && loras->empty() && !layer.wqkv_s && !layer.wqkv_gate_s &&
+    const bool causal = cparams.causal_attn;
+    auto * panels = !model.packed[il].recurrent && loras->empty() && !layer.wqkv_s && !layer.wqkv_gate_s &&
+                                    !layer.ssm_beta_s && !layer.ssm_alpha_s && n_seqs == 1 && n_seq_tokens == 16 &&
+                                    num_v_heads == 32 && layer.ssm_beta && layer.ssm_alpha
+                            ? input_panels(ctx0, model.dev_layer(il), cur, layer.wqkv, layer.wqkv_gate,
+                                           causal ? layer.ssm_beta : nullptr, causal ? layer.ssm_alpha : nullptr)
+                            : nullptr;
+    if (panels) {
+        qkv_mixed = ggml_reshape_3d(ctx0, input_panel_view(ctx0, panels, 8192, 0), 8192, 16, 1);
+        z = input_panel_view(ctx0, panels, 4096, 8192);
+        cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+        cb(z, "z", il);
+        // Masked preview does not consume the two causal projections.
+        beta = causal ? input_panel_view(ctx0, panels, 32, 12288) : build_lora_mm(layer.ssm_beta, cur);
+        alpha = causal ? input_panel_view(ctx0, panels, 32, 12320) : build_lora_mm(layer.ssm_alpha, cur);
+    } else if (model.packed[il].recurrent && loras->empty() && !layer.wqkv_s && !layer.wqkv_gate_s &&
             !layer.ssm_beta_s && !layer.ssm_alpha_s) {
         auto * projection = build_lora_mm(model.packed[il].recurrent, cur);
         int64_t offset = 0;
@@ -547,6 +773,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
+    auto * beta_input = beta;
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
@@ -580,6 +807,32 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
         }
         return state;
     };
+    using make_recurrent_t = ggml_tensor * (*)(ggml_backend_dev_t, ggml_context *, ggml_tensor *, ggml_tensor *,
+                                               ggml_tensor *, ggml_tensor *, ggml_tensor *, float);
+    const bool prefill = cparams.causal_attn && n_seq_tokens >= 128 && cparams.n_rs_seq == 16;
+    auto * dev_recurrent = cparams.offload_kqv && (n_seq_tokens == 16 || prefill) && n_seqs == 1 && num_k_heads == 16 &&
+                                           num_v_heads == 32 && head_k_dim == 128 && head_v_dim == 128
+                                   ? model.dev_layer(il)
+                                   : nullptr;
+    const char * recurrent_op = prefill ? "clover_prefill_recurrent" : "clover_recurrent";
+    auto make_recurrent = dev_recurrent ? reinterpret_cast<make_recurrent_t>(ggml_backend_reg_get_proc_address(
+                                                  ggml_backend_dev_backend_reg(dev_recurrent), recurrent_op))
+                                        : nullptr;
+    const bool direct_history = !prefill && make_recurrent && model.masked_draft_reads_recurrent_state_only() &&
+                                cparams.n_rs_seq == 16 && mctx_cur->get_size() == 1 && mctx_cur->get_head() == 0 && mctx_cur->get_n_rs() == 1 &&
+                                mctx_cur->get_rs_z() < 0 && conv_kernel_size == 4 && conv_channels == 8192 &&
+                                conv_states_all->ne[0] == 3 * conv_channels && conv_states_all->ne[1] == 17 &&
+                                conv_states_all->type == GGML_TYPE_F32 && ggml_is_contiguous(conv_states_all) &&
+                                conv_states_all->buffer && !conv_states_all->view_src;
+    auto history_view = [&]() {
+        // Keep the rollback index allocated even when all state gathers disappear.
+        ggml_build_forward_expand(gf, inp->s_copy_main);
+        auto * view =
+                ggml_view_3d(ctx0, conv_states_all, 3, conv_channels, 1, 3 * sizeof(float), conv_states_all->nb[1], 0);
+        inp->state_views.push_back(view);
+        return view;
+    };
+    ggml_tensor * prepared = nullptr;
     ggml_tensor * direct_conv = nullptr;
     ggml_tensor * conv_input  = nullptr;
     if (preview) {
@@ -587,8 +840,8 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
         GGML_ASSERT(layer.ssm_conv1d_right && layer.ssm_bd_logit_scale && layer.ssm_bd_history_bias &&
                     layer.ssm_bd_history_c && hparams.ssm_bd_reference_block_size > 0);
         // Preview uses the committed convolution history for its left context.
-        auto * history = load_state(conv_states_all);
-        history        = ggml_reshape_3d(ctx0, history, conv_kernel_size - 1, conv_channels, n_seqs);
+        auto * history = direct_history ? history_view() :
+                ggml_reshape_3d(ctx0, load_state(conv_states_all), conv_kernel_size - 1, conv_channels, n_seqs);
         {
             using fn  = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *);
             auto reg  = ggml_backend_dev_backend_reg(model.dev_layer(il));
@@ -603,83 +856,126 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
         }
     } else {
         const bool single_sequence = n_seqs == 1 && mctx_cur->get_head() == 0 && mctx_cur->get_size() == 1;
-        const bool rollback_block = n_seq_tokens == 16 && cparams.n_rs_seq == 16 && conv_states_all->ne[1] == 17;
+        const bool rollback_block = (n_seq_tokens == 16 || prefill) &&
+                                    cparams.n_rs_seq == 16 && conv_states_all->ne[1] == 17;
         if (single_sequence && rollback_block && conv_channels == 8192 && conv_kernel_size == 4) {
             using fn  = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *);
             auto reg  = ggml_backend_dev_backend_reg(model.dev_layer(il));
             auto make = reinterpret_cast<fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ssm_conv_histories"));
             if (make) {
-                auto * history = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+                auto * history = direct_history ? history_view() : build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
                 auto * joined  = make(ctx0, conv_states_all, history, qkv_mixed, conv_kernel);
                 if (joined) {
                     const size_t cache_bytes = ggml_nbytes(conv_states_all);
-                    direct_conv = ggml_view_2d(ctx0, joined, conv_channels, n_seq_tokens, conv_channels * sizeof(float),
-                                               cache_bytes);
-                    ggml_build_forward_expand(gf, direct_conv);
+                    // Preserve the 17 snapshots at the front of the joined
+                    // buffer so the existing direct history copy still applies.
+                    auto * combined = make_recurrent
+                                              ? make_recurrent(dev_recurrent, ctx0, joined, alpha, beta_input,
+                                                               layer.ssm_dt, layer.ssm_a, 0)
+                                              : nullptr;
+                    if (combined) {
+                        joined = combined;
+                        prepared = ggml_view_1d(ctx0, joined, (8192 + 64) * n_seq_tokens, cache_bytes);
+                    } else {
+                        direct_conv = ggml_view_2d(ctx0, joined, conv_channels, n_seq_tokens,
+                                                   conv_channels * sizeof(float), cache_bytes);
+                    }
+                    ggml_build_forward_expand(gf, prepared ? prepared : direct_conv);
                     auto * histories = ggml_view_1d(ctx0, joined, ggml_nelements(conv_states_all), 0);
                     ggml_build_forward_expand(gf, ggml_cpy(ctx0, histories, conv_states_all));
                 }
             }
         }
-        if (!direct_conv) {
+        if (!direct_conv && !prepared) {
             conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
         }
     }
 
-    ggml_tensor * state = load_state(ssm_states_all);
-    state               = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    // Only the one-cell compact Metal path reads a single already materialized
+    // state without zeroing, relocating, or copying any other cache rows.
+    const bool direct_state = make_recurrent &&
+                              model.masked_draft_reads_recurrent_state_only() && n_seq_tokens == 16 && n_seqs == 1 &&
+                              cparams.n_rs_seq == 16 && mctx_cur->get_size() == 1 && mctx_cur->get_n_rs() == 1 &&
+                              mctx_cur->get_rs_z() < 0 && head_v_dim == 128 && num_v_heads == 32 &&
+                              ssm_states_all->ne[1] == 18 && ssm_states_all->type == GGML_TYPE_F32 &&
+                              ggml_is_contiguous(ssm_states_all) && ssm_states_all->buffer && !ssm_states_all->view_src;
+    ggml_tensor * state;
+    if (direct_state) {
+        const size_t column = head_v_dim * sizeof(float);
+        state = ggml_view_4d(ctx0, ssm_states_all, head_v_dim, head_v_dim, num_v_heads, 1, column, head_v_dim * column,
+                             ssm_states_all->nb[1], 0);
+        inp->state_views.push_back(state);
+    } else {
+        state = ggml_reshape_4d(ctx0, load_state(ssm_states_all), head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    }
     cb(state, "state_predelta", il);
 
-    ggml_tensor * conv_output_proper = direct_conv ? direct_conv : ggml_ssm_conv(ctx0, conv_input, conv_kernel);
-    if (preview && !direct_conv) {
-        // Independent future taps: right tap d-1 multiplies input at t+d.
-        for (int64_t d = 1; d < conv_kernel_size && d < n_seq_tokens; ++d) {
-            auto * future = ggml_view_3d(ctx0, qkv_mixed, conv_channels, n_seq_tokens - d, n_seqs, qkv_mixed->nb[1],
-                                         qkv_mixed->nb[2], d * qkv_mixed->nb[1]);
-            // Each transposed row supplies one tap across all convolution channels.
-            auto * taps = model.packed[il].right_taps;
-            if (!taps) {
-                taps = ggml_cont(ctx0, ggml_transpose(ctx0, model.layers[il].ssm_conv1d_right));
+    ggml_tensor * conv_output_silu = nullptr;
+    ggml_tensor * q_conv = nullptr;
+    ggml_tensor * k_conv = nullptr;
+    ggml_tensor * v_conv = nullptr;
+    if (!prepared) {
+        ggml_tensor * conv_output_proper = direct_conv ? direct_conv : ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+        if (preview && !direct_conv) {
+            // Independent future taps: right tap d-1 multiplies input at t+d.
+            for (int64_t d = 1; d < conv_kernel_size && d < n_seq_tokens; ++d) {
+                auto * future = ggml_view_3d(ctx0, qkv_mixed, conv_channels, n_seq_tokens - d, n_seqs, qkv_mixed->nb[1],
+                                             qkv_mixed->nb[2], d * qkv_mixed->nb[1]);
+                // Each transposed row supplies one tap across all convolution channels.
+                auto * taps = model.packed[il].right_taps;
+                if (!taps) {
+                    taps = ggml_cont(ctx0, ggml_transpose(ctx0, model.layers[il].ssm_conv1d_right));
+                }
+                auto * tap = ggml_view_1d(ctx0, taps, conv_channels, (d - 1) * taps->nb[1]);
+                auto * term = ggml_mul(ctx0, future, tap);
+                conv_output_proper = ggml_add(ctx0, conv_output_proper, ggml_pad(ctx0, term, 0, d, 0, 0));
             }
-            auto * tap = ggml_view_1d(ctx0, taps, conv_channels, (d - 1) * taps->nb[1]);
-            auto * term        = ggml_mul(ctx0, future, tap);
-            conv_output_proper = ggml_add(ctx0, conv_output_proper, ggml_pad(ctx0, term, 0, d, 0, 0));
+        }
+        cb(conv_output_proper, "conv_output_raw", il);
+
+        conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+        cb(conv_output_silu, "conv_output_silu", il);
+
+        ggml_tensor * conv_qkv_mix = conv_output_silu;
+
+        int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+        int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, qkv_dim);
+
+        q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                              ggml_row_size(conv_qkv_mix->type, head_k_dim), nb1_qkv, nb1_qkv * n_seq_tokens, 0);
+
+        k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                              ggml_row_size(conv_qkv_mix->type, head_k_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
+                              head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
+
+        v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                              ggml_row_size(conv_qkv_mix->type, head_v_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
+                              ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
+
+        cb(q_conv, "q_conv", il);
+        cb(k_conv, "k_conv", il);
+        cb(v_conv, "v_conv", il);
+
+        q_conv = build_gdn_l2_norm(ctx0, q_conv, 1e-6f);
+        k_conv = build_gdn_l2_norm(ctx0, k_conv, 1e-6f);
+
+        if (make_recurrent && !preview) {
+            prepared = make_recurrent(dev_recurrent, ctx0, conv_output_proper, alpha, beta_input, layer.ssm_dt,
+                                      layer.ssm_a, 0);
         }
     }
-    cb(conv_output_proper, "conv_output_raw", il);
-
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-    cb(conv_output_silu, "conv_output_silu", il);
-
-    ggml_tensor * conv_qkv_mix = conv_output_silu;
-
-    int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
-    int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, qkv_dim);
-
-    ggml_tensor * q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(conv_qkv_mix->type, head_k_dim),
-            nb1_qkv,
-            nb1_qkv * n_seq_tokens,
-            0);
-
-    ggml_tensor * k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(conv_qkv_mix->type, head_k_dim),
-            nb1_qkv,
-            nb1_qkv * n_seq_tokens,
-            head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
-
-    ggml_tensor * v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(conv_qkv_mix->type, head_v_dim),
-            nb1_qkv,
-            nb1_qkv * n_seq_tokens,
-            ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
-
-    cb(q_conv, "q_conv", il);
-    cb(k_conv, "k_conv", il);
-    cb(v_conv, "v_conv", il);
-
-    q_conv = build_gdn_l2_norm(ctx0, q_conv, 1e-6f);
-    k_conv = build_gdn_l2_norm(ctx0, k_conv, 1e-6f);
+    if (prepared) {
+        auto view = [&](int channels, int heads, size_t offset) {
+            const size_t stride = channels * sizeof(float);
+            return ggml_view_4d(ctx0, prepared, channels, heads, n_seq_tokens, 1, stride, stride * heads,
+                                stride * heads * n_seq_tokens, offset * sizeof(float));
+        };
+        q_conv = view(128, 16, 0);
+        k_conv = view(128, 16, 2048 * n_seq_tokens);
+        v_conv = view(128, 32, 4096 * n_seq_tokens);
+        gate = view(1, 32, 8192 * n_seq_tokens);
+        beta = view(1, 32, 8224 * n_seq_tokens);
+    }
 
     if (num_k_heads != num_v_heads && (preview || !cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
         q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
@@ -688,6 +984,22 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
 
     auto build_preview = [&]() -> ggml_tensor * {
         const auto & layer = model.layers[il];
+        if (cparams.offload_kqv && ssm_states_all->buffer && num_k_heads == 16 &&
+            num_v_heads == 32 && head_k_dim == 128 && head_v_dim == 128 && n_seq_tokens == 16 && n_seqs == 1) {
+            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ssm_states_all->buffer));
+            using make_t = ggml_tensor * (*)(ggml_backend_dev_t, ggml_context *, ggml_tensor *, ggml_tensor *,
+                                             ggml_tensor *, ggml_tensor *, ggml_tensor *, float);
+            auto make = dev ? reinterpret_cast<make_t>(ggml_backend_reg_get_proc_address(
+                                      ggml_backend_dev_backend_reg(dev), "clover_draft_layout"))
+                            : nullptr;
+            if (make) {
+                const float ratio = logf(float(n_seq_tokens) / hparams.ssm_bd_reference_block_size);
+                if (auto * mix = make(dev, ctx0, conv_output_silu, state, layer.ssm_bd_logit_scale,
+                                      layer.ssm_bd_history_bias, layer.ssm_bd_history_c, ratio)) {
+                    return mix;
+                }
+            }
+        }
         cb(q_conv, "clover_preview_q", il);
         cb(k_conv, "clover_preview_k", il);
         auto * q      = ggml_permute(ctx0, q_conv, 0, 2, 1, 3);
@@ -743,7 +1055,14 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
 
     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 
-    ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
+    // The verifier can overlap its separate gate activation with the state update.
+    ggml_tensor * attn_out_norm =
+            make_recurrent
+                    ? make_recurrent(dev_recurrent, ctx0, output, layer.ssm_norm, z_2d, nullptr, nullptr, norm_rms_eps)
+                    : nullptr;
+    if (!attn_out_norm) {
+        attn_out_norm = build_norm_gated(output, layer.ssm_norm, z_2d, il);
+    }
 
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
@@ -759,6 +1078,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
 
     ggml_tensor *router_logits = nullptr, *shared_value = nullptr, *shared_gate = nullptr;
     const auto & layer = model.layers[il];
+    const int64_t routes = n_expert_used;
     const bool single_block = cur->ne[1] == 16 && ubatch.n_seqs == 1;
     const bool unscaled = !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s;
     if (single_block && loras->empty() && unscaled && layer.ffn_gate_inp_shexp && layer.ffn_down_shexp) {
@@ -776,7 +1096,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             shared_value  = ggml_mul_mat(ctx0, layer.ffn_down_shexp, ggml_swiglu(ctx0, gu));
         }
     }
-    if (!cparams.causal_attn && hparams.expert_block_coreset_top_p > 0.0f) {
+    if ((!cparams.causal_attn) && hparams.expert_block_coreset_top_p > 0.0f) {
         // Single-request preview: retain the smallest block-wide expert coreset
         // whose accumulated per-token top-k probability mass reaches top_p.
         GGML_ASSERT(ubatch.n_seqs == 1);
@@ -785,10 +1105,10 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
         }
         cb(router_logits, "clover_coreset_logits", il);
         auto * probs    = ggml_soft_max(ctx0, router_logits);
-        auto * ids      = ggml_argsort_top_k(ctx0, router_logits, n_expert_used);
+        auto * ids      = ggml_argsort_top_k(ctx0, router_logits, routes);
         ggml_tensor * masked   = nullptr;
         auto *        device   = model.dev_layer(il);
-        if (device && n_expert == 256 && n_expert_used == 8 && cur->ne[1] == 16) {
+        if (device && n_expert == 256 && routes == 8 && cur->ne[1] == 16) {
             using make_t = ggml_tensor * (*)(ggml_backend_dev_t, ggml_context *, ggml_tensor *, ggml_tensor *,
                                              ggml_tensor *, float);
             auto make    = reinterpret_cast<make_t>(
@@ -803,8 +1123,8 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             auto * selected = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_expert, cur->ne[1]), ids);
             auto * shape    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_expert);
             auto * mass =
-                ggml_get_rows_back(ctx0, ggml_reshape_2d(ctx0, selected, 1, n_expert_used * cur->ne[1]),
-                                   ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), n_expert_used * cur->ne[1]), shape);
+                ggml_get_rows_back(ctx0, ggml_reshape_2d(ctx0, selected, 1, routes * cur->ne[1]),
+                                   ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), routes * cur->ne[1]), shape);
             mass         = ggml_reshape_1d(ctx0, mass, n_expert);
             mass         = ggml_div(ctx0, mass, ggml_clamp(ctx0, ggml_sum_rows(ctx0, mass), 1e-9f, INFINITY));
             auto * order = ggml_argsort(ctx0, mass, GGML_SORT_ORDER_DESC);
@@ -830,7 +1150,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
             nullptr,
-            n_expert, n_expert_used,
+            n_expert, routes,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
@@ -838,6 +1158,17 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_ffn(ggml_tensor * cur, 
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
+    const bool verifier = cparams.causal_attn && routes == 6;
+    const bool masked = !cparams.causal_attn && routes == 8;
+    if (single_block && (verifier || masked)) {
+        using make_t = bool (*)(ggml_context *, ggml_tensor *, int *);
+        auto * reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
+        auto make = reinterpret_cast<make_t>(ggml_backend_reg_get_proc_address(reg, "clover_build_experts"));
+        if (make) {
+            // Metal checks the weight layout and leaves the ordinary graph intact on fallback.
+            make(ctx0, moe_out, verifier ? res->clover_verify_args : nullptr);
+        }
+    }
     cb(moe_out, "ffn_moe_out", il);
 
     if (model.layers[il].ffn_up_shexp != nullptr) {

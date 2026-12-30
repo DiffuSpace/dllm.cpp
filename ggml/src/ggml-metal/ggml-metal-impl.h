@@ -145,6 +145,28 @@
 #define OP_SUM_ROWS_NUM_SUM_ROWS 10
 #define OP_SUM_ROWS_NUM_MEAN     11
 
+// Clover Q4_0 experts use 8 x 512 tiles (128 blocks, nine 16-bit words each).
+// A 512 x 2048 matrix has the same size in either projection direction.
+enum {
+    CLOVER_TILE_BLOCKS = 8 * (512 / 32),
+    CLOVER_TILE_WORDS  = CLOVER_TILE_BLOCKS * 9,
+    CLOVER_TILES       = (512 * 2048) / (8 * 512),
+    CLOVER_MAX_SCALES  = 1 << 10,
+};
+
+// Per-expert scratch for ranking the 65536 possible half-precision bit patterns.
+typedef struct {
+    uint32_t mask[2048];
+    uint16_t rank[2048];
+} clover_scale_ranks;
+
+// Each column stores eight 10-bit indices as eight low bytes and one high word.
+typedef struct {
+    uint16_t values[CLOVER_MAX_SCALES];
+    uint8_t  low[CLOVER_TILES][16][8];
+    uint16_t high[CLOVER_TILES][16];
+} clover_scale_table;
+
 // kernel argument structs
 //
 // - element counters (e.g. ne00) typically use int32_t to reduce register usage

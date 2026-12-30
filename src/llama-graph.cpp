@@ -376,6 +376,24 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->s_copy(i);
         }
+
+        // Rebind on every invocation, including cached graphs. s_copy() consumes
+        // the rollback index, so reuse the value also read by the convolution.
+        for (ggml_tensor * view : state_views) {
+            auto * bank = view->view_src;
+            GGML_ASSERT(n_rs == 1 && data[0] >= 0 && data[0] <= 16 && (bank->ne[1] == 17 || bank->ne[1] == 18));
+            GGML_ASSERT(ggml_nbytes(view) == bank->nb[1]);
+            const size_t offset = data[0] * bank->nb[1];
+            view->view_offs = offset;
+            view->data = static_cast<char *>(bank->data) + offset;
+            if (view->op == GGML_OP_VIEW) {
+                memcpy(view->op_params, &offset, sizeof(offset));
+            }
+        }
+    }
+    // Rebind only after the views point at this decode's starting state.
+    if (batch) {
+        bind_batch(batch_ops.data(), batch_ops.size(), &batch->saved, &batch->origin);
     }
 }
 
@@ -888,6 +906,8 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_preview     = nullptr;
+    clover_verify_args[1] = 16;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
@@ -1596,6 +1616,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
     }
+    // Replace the unexpanded selection subgraph only when both outputs can
+    // be computed together. Downstream scaling still applies to the weights.
+    if (arch == LLM_ARCH_CLOVER_MOE && n_tokens == 16 && n_expert == 256 &&
+        (n_expert_used == 6 || n_expert_used == 8) && !moe_slots && !cparams.warmup &&
+        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && !exp_probs_b && hparams.n_expert_groups <= 1 &&
+        down_exps && down_exps->buffer) {
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(down_exps->buffer));
+        if (dev) {
+            using make_t = ggml_tensor * (*)(ggml_backend_dev_t, ggml_context *, ggml_tensor *, int);
+            auto make = reinterpret_cast<make_t>(
+                    ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "clover_routes"));
+            if (auto * packed = make ? make(dev, ctx0, selection_probs, n_expert_used) : nullptr) {
+                weights = ggml_view_3d(ctx0, packed, 1, n_expert_used, 16, sizeof(float), packed->nb[1], 0);
+                selected_experts = ggml_view_2d(ctx0, packed, n_expert_used, 16, packed->nb[1], packed->nb[2]);
+                selected_experts->type = GGML_TYPE_I32;
+                cb(selected_experts, "ffn_moe_topk", il);
+                cb(weights, "ffn_moe_weights_norm", il);
+            }
+        }
+    }
+
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
         cb(weights, "ffn_moe_weights_scaled", il);
@@ -1861,7 +1902,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_down_scaled", il);
     }
 
-    if (!weight_before_ffn && !cparams.warmup && !moe_slots && down_exps && down_exps->buffer) {
+    if ((n_tokens == 16 || (arch == LLM_ARCH_CLOVER_MOE && n_tokens >= 128)) &&
+        !weight_before_ffn && !cparams.warmup && !moe_slots && down_exps && down_exps->buffer) {
         auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(down_exps->buffer));
         if (dev) {
             using make_t = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *);

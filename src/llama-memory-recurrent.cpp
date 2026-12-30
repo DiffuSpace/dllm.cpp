@@ -102,7 +102,11 @@ llama_memory_recurrent::llama_memory_recurrent(
         // Rollback snapshots and serialized states keep their ordinary row indices.
         const bool factors = offload && mem_size == 1 && type_s == GGML_TYPE_F32 && hparams.ssm_d_state == 128 &&
                 n_rs_seq > 1 && n_rs_seq * uint64_t(2 * 128 + 1) <= 128 * 128 &&
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(model.dev_layer(i)), "ggml_gated_delta_net_replay");
+                (ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(model.dev_layer(i)),
+                                                   "ggml_gated_delta_net_replay") ||
+                 (model.arch == LLM_ARCH_CLOVER_MOE && n_rs_seq == 16 && hparams.n_embd_s() == 32 * 128 * 128 &&
+                  ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(model.dev_layer(i)),
+                                                    "ggml_gated_delta_net_replay_batch")));
         ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows + factors);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
@@ -189,10 +193,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 // Repeated trims still address the same recorded block.
                 const int64_t rollback = int64_t(cell.pos) - p0 + 1 + (replay.empty() ? 0 : rs_idx[seq_id]);
                 if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
-                    if (rollback < n_rs_seq) { // the block's initial state is already in the last slot
-                        for (const auto & restore : replay) {
-                            restore(rollback);
-                        }
+                    // A compact backend may also have to materialize the initial slot.
+                    for (const auto & restore : replay) {
+                        restore(rollback);
                     }
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     cell.pos = p0 - 1;

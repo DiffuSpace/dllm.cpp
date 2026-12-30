@@ -16,6 +16,7 @@
 #include "speculative.h"
 #include "speculative-self.h"
 #include "speculative-penalty.h"
+#include "src/llama-ext.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -66,6 +67,15 @@ enum slot_state {
 enum server_state {
     SERVER_STATE_LOADING_MODEL,  // Server is starting up, model not fully loaded yet
     SERVER_STATE_READY,          // Server is ready and model is loaded
+};
+
+struct server_clover {
+    llama_clover_session session;
+    llama_clover_request request;
+    int draft_limit = 0;
+
+    server_clover(llama_context * ctx, const llama_tokens & prompt) :
+        session(llama_get_model(ctx)), request(ctx, session.reg, prompt.data(), int(prompt.size())) {}
 };
 
 struct server_slot {
@@ -176,6 +186,7 @@ struct server_slot {
 
     common_sampler_ptr smpl;
     common_self_penalty self_penalty;
+    std::unique_ptr<server_clover> clover;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -215,6 +226,7 @@ struct server_slot {
         }
         generated_tokens.clear();
         self_penalty.reset();
+        clover.reset();
         generated_token_probs.clear();
         json_schema = json();
 
@@ -2300,8 +2312,10 @@ private:
     void decode_self_round(server_slot & slot) {
         const auto & self_spec = slot.task->params.speculative.self;
         try {
+            auto * clover = slot.clover.get();
             const auto round = common_self_spec_step(ctx_tgt, slot.prompt.tokens.pos_next(), slot.sampled, self_spec,
-                                                     &slot.self_penalty);
+                                                     &slot.self_penalty, clover && clover->request.active,
+                                                     clover && clover->request.seeded() ? &clover->draft_limit : nullptr);
             const int accepted = (int) round.tokens.size() - 1;
             slot.n_draft_total += self_spec.width - 1;
             slot.n_draft_accepted += accepted;
@@ -2425,7 +2439,8 @@ private:
             }
         }
 
-        if (params_base.speculative.has_self()) {
+        const bool self_speculative = params_base.speculative.has_self();
+        if (self_speculative) {
             const auto & self_spec = params_base.speculative.self;
             auto & slot = slots.front();
             if (slot.state == SLOT_STATE_GENERATING) {
@@ -2434,6 +2449,7 @@ private:
                     return;
                 }
                 // The final context positions only have room for causal single-token steps.
+                slot.clover.reset();
                 llama_set_n_expert_used(ctx_tgt, self_spec.verify_experts);
             } else {
                 llama_set_n_expert_used(ctx_tgt, 0);
@@ -2812,6 +2828,9 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             LOG_INF("slot %12.*s: id %2d | task %d | Checking checkpoint with [%d, %d] against %d...\n", 12,
                                                 func_name, (slot).id, ((slot).task ? (slot).task->id : -1), cur.pos_min, cur.pos_max, pos_min_thold);
+                                            if (self_speculative) {
+                                                return cur.n_tokens <= n_past && cur.n_tokens < slot.task->n_tokens();
+                                            }
                                             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
                                         }
                                     );
@@ -2920,8 +2939,14 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
-                    const int32_t n_before_user = slot.task->params.n_before_user;
-                    const bool n_before_user_known = n_before_user > 0;
+                    int32_t checkpoint_pos = slot.task->params.n_before_user;
+                    if (self_speculative) {
+                        // Changing Clover's prefill shape can change its proposals. Resume at the last
+                        // full microbatch, or a logical batch if it ends with a partial microbatch.
+                        do_checkpoint = do_checkpoint && slot.task->params.cache_prompt;
+                        const int32_t step = n_batch % n_ubatch == 0 ? n_ubatch : n_batch;
+                        checkpoint_pos = do_checkpoint ? (slot.task->n_tokens() - 1) / step * step : -1;
+                    }
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < n_batch) {
@@ -2947,10 +2972,7 @@ private:
 
                         slot.n_prompt_tokens_processed++;
 
-                        // stop the prompt batch exactly before the latest user input, so a checkpoint
-                        // can be created after the previous messages
-                        if (!params_base.speculative.has_self() && n_before_user_known &&
-                            slot.prompt.n_tokens() == n_before_user) {
+                        if (slot.prompt.n_tokens() == checkpoint_pos) {
                             break;
                         }
 
@@ -2959,9 +2981,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        // A different prefill batch shape can change Clover's proposals. In
-                        // self-speculative mode, save checkpoints only at normal batch boundaries.
-                        if (do_checkpoint && !params_base.speculative.has_self()) {
+                        if (do_checkpoint && !self_speculative) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -2998,7 +3018,7 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints
-                        if (!n_before_user_known && !near_prompt_end) {
+                        if (checkpoint_pos <= 0 && !near_prompt_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -3010,23 +3030,9 @@ private:
                     // their token position is the batch start rather than the prompt end
                     const int32_t n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    {
-                        const bool is_on_user =
-                            n_before_user_known &&
-                            n_tokens_start == n_before_user;
-
-                        const bool is_after_user =
-                            n_before_user_known &&
-                            n_tokens_start > n_before_user;
-
-                        const bool is_allowed =
-                            !n_before_user_known ||
-                            is_on_user ||
-                            (is_after_user && near_prompt_end);
-
-                        if (do_checkpoint && !is_allowed) {
-                            do_checkpoint = false;
-                        }
+                    if (checkpoint_pos > 0 && n_tokens_start != checkpoint_pos &&
+                        !(n_tokens_start > checkpoint_pos && near_prompt_end)) {
+                        do_checkpoint = false;
                     }
 
                     // nothing to checkpoint yet
@@ -3266,8 +3272,14 @@ private:
                     // prompt evaluated for next-token prediction
                     slot.state = SLOT_STATE_GENERATING;
 
+                    const auto & self = params_base.speculative.self;
                     if (slot.can_speculate()) {
                         common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    } else if (params_base.speculative.has_self() && slot.task->params.n_predict != 1 &&
+                               slot.prompt.tokens.pos_next() + self.width <= slot.n_ctx &&
+                               common_self_can_use_clover(params_base, self)) {
+                        // Seed the request shortlist only when a full block fits.
+                        slot.clover = std::make_unique<server_clover>(ctx_tgt, slot.prompt.tokens.get_tokens());
                     }
                 } else if (slot.state != SLOT_STATE_GENERATING) {
                     continue; // continue loop of slots
@@ -3482,6 +3494,11 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+
+    // Shutdown can interrupt a request. Release its session on the inference thread.
+    for (auto & slot : impl->slots) {
+        slot.clover.reset();
+    }
 }
 
 void server_context::terminate() {
